@@ -174,6 +174,92 @@ fn main() {
         }
     }
 
+    // ---- 7b. 下包期间安放者位置抖动实测（决定「移动打断」阈值）----
+    {
+        use parser::second_pass::variants::Variant;
+        let get_str = |e: &parser::second_pass::game_events::GameEvent, n: &str| -> Option<String> {
+            e.fields.iter().find(|f| f.name == n).and_then(|f| match &f.data {
+                Some(Variant::String(v)) => Some(v.clone()),
+                _ => None,
+            })
+        };
+        // 玩家趟列：tick / steamid / X / Y / Z
+        let pcol = |n: &str| -> Vec<Option<f32>> {
+            players.prop_controller.prop_infos.iter()
+                .find(|i| i.prop_friendly_name == n)
+                .and_then(|i| players.df.get(&i.id))
+                .and_then(|c| match &c.data { Some(VarVec::F32(d)) => Some(d.clone()), _ => None })
+                .unwrap_or_default()
+        };
+        let tick_col2: Vec<Option<i32>> = players.prop_controller.prop_infos.iter()
+            .find(|i| i.prop_friendly_name == "tick")
+            .and_then(|i| players.df.get(&i.id))
+            .and_then(|c| match &c.data { Some(VarVec::I32(d)) => Some(d.clone()), _ => None })
+            .unwrap_or_default();
+        let sid_col2: Vec<Option<u64>> = players.prop_controller.prop_infos.iter()
+            .find(|i| i.prop_friendly_name == "steamid")
+            .and_then(|i| players.df.get(&i.id))
+            .and_then(|c| match &c.data { Some(VarVec::U64(d)) => Some(d.clone()), _ => None })
+            .unwrap_or_default();
+        let xc = pcol("X"); let yc = pcol("Y"); let zc = pcol("Z");
+
+        let _ = writeln!(r, "\n=== 7b. 下包期间安放者位置抖动实测 ===");
+        // 收集所有 beginplant 事件 (tick, steamid)
+        let mut plants: Vec<(i32, String)> = vec![];
+        for e in events.game_events.iter().filter(|e| e.name == "bomb_beginplant") {
+            if let Some(sid) = get_str(e, "user_steamid") {
+                plants.push((e.tick, sid));
+            }
+        }
+        let _ = writeln!(r, "  共 {} 次安装动作", plants.len());
+        for (bi, (btick, bsid)) in plants.iter().enumerate().take(3) {
+            // 找对应的 planted（下一个 bomb_planted 且 tick > begin）
+            let planted_tick = events.game_events.iter()
+                .filter(|e| e.name == "bomb_planted" && e.tick > *btick)
+                .map(|e| e.tick)
+                .min();
+            let end = planted_tick.unwrap_or(*btick + 205);
+            let sid_num: u64 = bsid.parse().unwrap_or(0);
+            // 抽该 steamid 在 [btick, end] 内的 X/Y/Z
+            let mut xs: Vec<f32> = vec![]; let mut ys: Vec<f32> = vec![]; let mut zs: Vec<f32> = vec![];
+            let mut sample_ticks: Vec<i32> = vec![];
+            for k in 0..tick_col2.len() {
+                if sid_col2.get(k).copied().flatten() != Some(sid_num) { continue; }
+                let tk = tick_col2.get(k).copied().flatten();
+                if let Some(t) = tk {
+                    if t >= *btick && t <= end {
+                        if let Some(xv) = xc.get(k).copied().flatten() { xs.push(xv); }
+                        if let Some(yv) = yc.get(k).copied().flatten() { ys.push(yv); }
+                        if let Some(zv) = zc.get(k).copied().flatten() { zs.push(zv); }
+                        sample_ticks.push(t);
+                    }
+                }
+            }
+            if xs.is_empty() {
+                let _ = writeln!(r, "  install#{bi} begin={btick} end={end} sid={bsid}: 无位置样本");
+                continue;
+            }
+            // 抖动统计：相对首样本的最大位移
+            let (fx, fy, fz) = (xs[0], ys[0], zs[0]);
+            let mut max_dx = 0f32; let mut max_dy = 0f32; let mut max_dz = 0f32; let mut max_dist = 0f32;
+            for j in 0..xs.len() {
+                let dx = (xs[j] - fx).abs(); let dy = (ys[j] - fy).abs(); let dz = (zs[j] - fz).abs();
+                let dist = (dx*dx + dy*dy + dz*dz).sqrt();
+                if dx > max_dx { max_dx = dx; } if dy > max_dy { max_dy = dy; } if dz > max_dz { max_dz = dz; }
+                if dist > max_dist { max_dist = dist; }
+            }
+            let _ = writeln!(r, "  install#{bi} begin={btick} end={end} sid={bsid} 样本={}",
+                xs.len());
+            let _ = writeln!(r, "    首样本=({:.3},{:.3},{:.3}) 最大位移: |dx|={:.3} |dy|={:.3} |dz|={:.3} 欧氏={:.3}",
+                fx, fy, fz, max_dx, max_dy, max_dz, max_dist);
+            // 打印前 5 个样本的原始坐标
+            let n = xs.len().min(5);
+            for j in 0..n {
+                let _ = writeln!(r, "      t={} ({:.3},{:.3},{:.3})", sample_ticks[j], xs[j], ys[j], zs[j]);
+            }
+        }
+    }
+
     // ---- 8. 行序与数据抽查（决定列转行方式）----
     // 取 tick / steamid / X / m_iHealth 四列前 25 行，判断行是 tick-major 还是 player-major。
     let tick_col = players

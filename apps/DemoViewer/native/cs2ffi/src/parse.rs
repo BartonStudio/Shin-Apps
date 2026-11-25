@@ -28,6 +28,8 @@ pub fn player_props() -> Vec<String> {
         "armor_value",
         "balance",
         "active_weapon_name",
+        // 拆弹器（友好名 has_defuser → CCSPlayerPawn.CCSPlayer_ItemServices.m_bHasDefuser）
+        "has_defuser",
         // 下蹲程度（前端动画混合，契约 frames.duck）
         "CCSPlayerPawn.CCSPlayer_MovementServices.m_flDuckAmount",
         // 记分板
@@ -70,6 +72,8 @@ pub const KEY_EVENTS: &[&str] = &[
     "bomb_exploded",
     "bomb_dropped",
     "bomb_pickup",
+    "bomb_beginplant",
+    "bomb_begindefuse",
     "item_pickup",
     "weapon_fire",
     "player_team",

@@ -40,6 +40,28 @@ enum class GrenadeKind : std::uint8_t { HE, Flash, Smoke, Molotov, Decoy };
 
 enum class C4Status : std::uint8_t { Carried, Dropped, Planted, Defused, Exploded };
 
+/// C4 动作相位（安装/拆除的完整过程态，供前端进度条直接读，不做二次加工）。
+/// 与 C4Status（结果态）互补：Planting/Defusing 是进行中，Aborted 是被打断。
+enum class C4Phase : std::uint8_t {
+    None,          // 无进行中的动作
+    Planting,      // 安装中（安放 C4 进度条进行中）
+    PlantAborted,  // 安装被打断（移动/跳跃/切枪/死亡/掉包/超时）
+    Defusing,      // 拆除中（拆弹进度条进行中）
+    DefuseAborted, // 拆除被打断（移动/跳跃/投掷/死亡/爆炸/超时）
+};
+
+/// 打断原因（C4PhaseInfo.abortReason，复盘用）。
+enum class C4AbortReason : std::uint8_t {
+    None = 0,      // 未打断
+    Death = 1,     // 执行者死亡
+    Move = 2,      // 移动/跳跃（位置任意分量变化）
+    WeaponSwitch = 3, // 切武器（仅安装有效）
+    Throw = 4,     // 投掷手雷（仅拆除有效）
+    BombExploded = 5, // 炸弹爆炸（仅拆除有效）
+    BombDropped = 6,  // 炸弹掉落（仅安装有效）
+    Timeout = 7,   // 超时未成功（兜底）
+};
+
 // ---- 几何 ----
 
 /// 三维位置，float32（4 字节/分量，见 §4.9 紧凑类型约定）。

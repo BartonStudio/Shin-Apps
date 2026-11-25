@@ -35,15 +35,29 @@ struct DemoMeta {
     std::string mapName;
     Tick maxTick = 0;
     float durationSec = 0.0f;  // maxTick / 64
-    std::uint64_t fileSize = 0;  // demo 文件字节数（File Loaded 卡片展示）
+    std::uint64_t fileSizeBytes = 0;  // demo 文件字节数（File Loaded 卡片展示）
 };
 
 /// 装载阶段（DemoLoaderNode 经 ReadData("progress") 暴露给前端）。
 enum class LoadStage : std::uint8_t { Idle, Parsing, Filling, Done, Error };
 
+/// 子步骤标签（把 Filling 阶段的内部环节摊开，供前端逐条展示加载进展）。
+/// 前端按 step 字符串直接显示，无需在此维护数字枚举映射。
+namespace LoadStep {
+    constexpr const char* Roster         = "roster";          // 名册 steamid→EntityId
+    constexpr const char* PlayerFrames   = "player-frames";   // 玩家快照列转行
+    constexpr const char* KillEvents     = "kill-events";     // 击杀事件
+    constexpr const char* Rounds         = "rounds";          // 回合表构建
+    constexpr const char* GroundWeapons  = "ground-weapons";  // 地上武器灌库
+    constexpr const char* Grenades       = "grenades";        // 投掷物灌库
+    constexpr const char* C4             = "c4";              // C4 状态机 + 实体
+    constexpr const char* Finalize       = "finalize";        // 玩家灌入 store
+} // namespace LoadStep
+
 class DemoLoader {
 public:
-    using ProgressFn = std::function<void(LoadStage stage, int percent)>;
+    // onProgress(stage, step)：stage 粗阶段、step 细步骤标签（可为 null）。
+    using ProgressFn = std::function<void(LoadStage stage, const char* step)>;
 
     /// 把 path 指向的 demo 灌进 store。失败返回 false 且 error 带说明。
     static bool Load(const std::string& path, EntityStore& store, DemoMeta& meta,
@@ -62,7 +76,7 @@ public:
         {
             std::error_code ec;
             const auto bytes = std::filesystem::file_size(path, ec);
-            meta.fileSize = ec ? 0 : static_cast<std::uint64_t>(bytes);
+            meta.fileSizeBytes = ec ? 0 : static_cast<std::uint64_t>(bytes);
         }
         meta.mapName = demo_map_name(h) ? demo_map_name(h) : "";
         meta.maxTick = static_cast<Tick>(demo_max_tick(h));
@@ -73,7 +87,7 @@ public:
             error = "demo_max_tick = 0（空录像或解析异常）";
             return false;
         }
-        if (onProgress) onProgress(LoadStage::Parsing, 10);
+        if (onProgress) onProgress(LoadStage::Parsing, LoadStep::Roster);
 
         // ---- 1. 名册：steamid → EntityId（内部自增 1..n）----
         const int64_t rosterN = demo_roster_count(h);
@@ -92,12 +106,17 @@ public:
             PlayerIdentity identity;
             identity.name = roster[i].name ? roster[i].name : "";
             identity.steamId = std::to_string(roster[i].steamid);
+            // 注意：完美世界竞技平台（国服）demo 的 team_number 语义与国际服相反。
+            // 实测 42k-Dust2.dem：team_number=2 一方用手枪局 USP-S / 后续 M4A1（CT 武器），
+            // team_number=3 一方用 Glock-18 / AK-47（T 武器）；且第一回合 round_end
+            // winner="CT"、reason="t_killed" 对应 team_number=3 全灭 —— 即 2=CT 3=T。
+            // 故此处按「2=CT 3=T」映射；若接入标准 Valve demo（2=T 3=CT）需改回标准映射。
             if (roster[i].team == 2) {
-                identity.team = Team::T;
-                identity.teamSlot = static_cast<std::uint8_t>(slotT++);
-            } else if (roster[i].team == 3) {
                 identity.team = Team::CT;
                 identity.teamSlot = static_cast<std::uint8_t>(slotCT++);
+            } else if (roster[i].team == 3) {
+                identity.team = Team::T;
+                identity.teamSlot = static_cast<std::uint8_t>(slotT++);
             }
             sidToId[roster[i].steamid] = id;
             strSidToId[identity.steamId] = id;
@@ -105,7 +124,7 @@ public:
         }
 
         // ---- 2. 玩家快照（列转行）+ 武器切换检测 ----
-        if (onProgress) onProgress(LoadStage::Filling, 30);
+        if (onProgress) onProgress(LoadStage::Filling, LoadStep::PlayerFrames);
         const int64_t N = demo_col_len(h, DEMO_PASS_PLAYER);
         if (N <= 0) {
             error = "玩家趟无数据";
@@ -131,6 +150,7 @@ public:
         const int32_t*  parmor  = demo_col_i32(h, DEMO_PASS_PLAYER, ARMOR_COL);
         const float*    pduck   = demo_col_f32(h, DEMO_PASS_PLAYER, DUCK_COL);
         const int32_t*  phealth = demo_col_i32(h, DEMO_PASS_PLAYER, HEALTH_COL);
+        const uint8_t*  pdefuser = demo_col_u8(h, DEMO_PASS_PLAYER, DEFUSER_COL);
         if (!psid || !ptick) {
             error = "玩家趟缺 steamid/tick 列";
             return false;
@@ -271,6 +291,36 @@ public:
                 }
             }
 
+            // 手里道具数量：各手雷在武器趟里 reserve 即持有数量（显示名/内部名都兼容）。
+            // molotov 与 incendiary 合并到同一槽（3）。二分查「≤ t 的最近一次更新」。
+            if (ammoReady) {
+                auto& timelines = ammo[static_cast<std::size_t>(id - 1)];
+                const auto readUtil = [&](std::initializer_list<const char*> names, int slot) {
+                    for (const char* name : names) {
+                        auto it = timelines.find(name);
+                        if (it == timelines.end()) continue;
+                        const auto& pts = it->second.pts;
+                        if (pts.empty()) continue;
+                        int lo = 0, hi = static_cast<int>(pts.size()) - 1, ans = -1;
+                        while (lo <= hi) {
+                            const int mid = (lo + hi) / 2;
+                            if (pts[mid].first <= t) { ans = mid; lo = mid + 1; }
+                            else hi = mid - 1;
+                        }
+                        if (ans >= 0) {
+                            s.utilCounts[slot] = static_cast<std::uint8_t>(
+                                std::min<std::uint16_t>(255, pts[ans].second.second));
+                        }
+                        return;
+                    }
+                };
+                readUtil({"High Explosive Grenade", "hegrenade"}, 0);
+                readUtil({"Flashbang", "flashbang"}, 1);
+                readUtil({"Smoke Grenade", "smokegrenade", "smoke"}, 2);
+                readUtil({"Incendiary Grenade", "incgrenade", "Molotov", "molotov"}, 3);
+                readUtil({"Decoy Grenade", "decoy"}, 4);
+            }
+
             // 位置（None→NaN 时沿用上一个有效值，避免跳 0 点）
             if (px && py && pz) {
                 if (!std::isnan(px[i])) { b.lastPos.x = px[i]; }
@@ -287,16 +337,22 @@ public:
             if (palive) s.alive = palive[i] != 0;
             if (phealth) s.health = static_cast<std::uint8_t>(phealth[i] < 0 ? 0 : (phealth[i] > 100 ? 100 : phealth[i]));
             // 契约逐帧字段：team 2/3 之外的值（0 等）= 未参战
+            // 完美世界 demo 的 team 语义反转（2=CT 3=T），这里映射回标准 2=T 3=CT，
+            // 使 ContractFeed 的弹道/伤害 team 与 identity.team 保持一致。
             if (pteam) {
                 const std::uint32_t tn = pteam[i];
-                s.team = (tn == 2 || tn == 3) ? static_cast<std::uint8_t>(tn) : 0;
+                if (tn == 2) s.team = 3;
+                else if (tn == 3) s.team = 2;
+                else s.team = 0;
             }
             if (pscore) s.score = static_cast<std::uint16_t>(pscore[i] < 0 ? 0 : pscore[i]);
             if (parmor) s.armor = static_cast<std::uint8_t>(parmor[i] < 0 ? 0 : parmor[i]);
             if (pduck) s.duck = pduck[i] < 0.0f ? 0.0f : (pduck[i] > 1.0f ? 1.0f : pduck[i]);
+            if (pdefuser) s.hasDefuser = pdefuser[i] != 0;
         }
 
         // ---- 3. 击杀事件 ----
+        if (onProgress) onProgress(LoadStage::Filling, LoadStep::KillEvents);
         const int64_t deathN = demo_event_count(h, "player_death");
         for (int64_t i = 0; i < deathN; ++i) {
             KillEvent e;
@@ -334,6 +390,7 @@ public:
         }
 
         // ---- 3b. round_start tick（地上武器生命周期封口 + 回合表构建）----
+        if (onProgress) onProgress(LoadStage::Filling, LoadStep::Rounds);
         std::vector<Tick> roundStarts;
         {
             const int64_t rsN = demo_event_count(h, "round_start");
@@ -401,6 +458,7 @@ public:
         //   合成 id 空间：0x10000000 + gid*4 + 段序（与投掷物 0x20000000 段隔离）。
         //   段尾 = min(下次被捡起的持有行 tick, 下一个 round_start)——
         //   行是稀疏流，躺在地上不动的枪不会再出行，用回合开始封口。
+        if (onProgress) onProgress(LoadStage::Filling, LoadStep::GroundWeapons);
         for (auto& [gid, gb] : ground) {
             if (gb.rows.empty()) continue;
             const std::vector<Tick>& owned = gb.ownedTicks;
@@ -442,6 +500,7 @@ public:
         // ---- 3d. 投掷物灌库：按「实体 id + 连续段」切分（与前端 worker 同款规则）----
         //   游戏会跨回合复用实体 id：tick 间隔 > 32 即断开新段；有效点 < 3 的段丢弃。
         //   合成 id：0x20000000 + 全局段序号。
+        if (onProgress) onProgress(LoadStage::Filling, LoadStep::Grenades);
         {
             constexpr Tick kTrajectoryGap = 32;
             std::uint32_t runCounter = 0;
@@ -502,13 +561,23 @@ public:
         }
 
         // ---- 3e. C4 状态机：bomb_* 事件 → 稀疏状态变更 + 静态 spec ----
+        if (onProgress) onProgress(LoadStage::Filling, LoadStep::C4);
         {
-            struct C4Event { Tick t; C4Status st; EntityId carrier; };
+            // 每个事件记录「本次 plant 自己的落点」：plantPos 是整场单例（C4Spec
+            // 只存最后一次），但 C4 实体帧构建需要按 tick 历史化——否则历史回合
+            // 的 planted 段全钉到最后一次 plant 的位置（实测第 3/5 回合 A 点下包
+            // 却显示在最后一次 plant 的 B 点）。
+            struct C4Event {
+                Tick t;
+                C4Status st;
+                EntityId carrier;
+                Vec3 plantPos{};
+            };
             std::vector<C4Event> c4Events;
             auto collect = [&](const char* name, C4Status st) {
                 const int64_t n = demo_event_count(h, name);
                 for (int64_t i = 0; i < n; ++i) {
-                    C4Event e{static_cast<Tick>(demo_event_tick(h, name, i)), st, 0};
+                    C4Event e{static_cast<Tick>(demo_event_tick(h, name, i)), st, 0, {}};
                     DemoVariant v;
                     if (demo_event_field(h, name, i, "user_steamid", &v) == 1 &&
                         v.tag == DEMO_VAR_STR && v.value.s) {
@@ -528,17 +597,21 @@ public:
 
             C4Spec spec;
             bool planted = false;
-            for (const C4Event& e : c4Events) {
+            for (C4Event& e : c4Events) {
                 store.AddC4StatusChange(kC4EntityId, e.t, e.st);
                 if (e.st == C4Status::Carried || e.st == C4Status::Dropped) spec.carrier = e.carrier;
                 if (e.st == C4Status::Planted) {
                     planted = true;
                     spec.plantTick = e.t;
                     spec.explodeTick = 0;  // 新一轮安放：清掉旧回合的爆炸终点
-                    // 安放位置：武器趟没有「安放后的 C4」实体行，用安放者脚下位置
+                    // 安放位置：武器趟没有「安放后的 C4」实体行，用安放者脚下位置。
+                    // 同时把本次 plant 的落点写进事件自身，供 C4 实体帧按 tick 历史化。
                     if (e.carrier != 0) {
                         const PlayerBuild& pb = builds[static_cast<std::size_t>(e.carrier - 1)];
-                        if (e.t < pb.frames.size()) spec.plantPos = pb.frames[e.t].pos;
+                        if (e.t < pb.frames.size()) {
+                            spec.plantPos = pb.frames[e.t].pos;
+                            e.plantPos = pb.frames[e.t].pos;
+                        }
                     }
                 }
                 // 爆炸事件可能属于更早回合的 plant（spec 记录的是最后一次安放），
@@ -552,27 +625,241 @@ public:
                 store.SetC4Spec(kC4EntityId, spec);
             }
 
+            // C4 动作相位状态机（安装/拆除的完整过程 + 打断原因）。
+            // demo 无 abort 事件，打断需按「执行者信号 + 事件截断」推断：
+            //   安装：bomb_beginplant → 成功 bomb_planted；打断 = 死亡/移动跳跃/切枪/掉包/超时
+            //   拆除：bomb_begindefuse → 成功 bomb_defused；打断 = 死亡/移动跳跃/投掷/爆炸/超时
+            // 时长：安装固定 3.2s；拆除 haskit 5s / 无 10s。
+            // 移动判定：执行者位置与动作起点严格不等（实测静止时坐标逐 tick 精确不变，无浮点噪声）。
+            {
+                constexpr Tick kPlantDuration = static_cast<Tick>(3.2 * 64);  // 安放 3.2s
+                constexpr Tick kDefuseKit    = 5 * 64;                        // 有拆弹器 5s
+                constexpr Tick kDefuseNoKit  = 10 * 64;                       // 无拆弹器 10s
+
+                auto readActor = [&](const char* name, int64_t i) -> EntityId {
+                    DemoVariant v;
+                    if (demo_event_field(h, name, i, "user_steamid", &v) == 1 &&
+                        v.tag == DEMO_VAR_STR && v.value.s) {
+                        auto it = strSidToId.find(v.value.s);
+                        if (it != strSidToId.end()) return it->second;
+                    }
+                    return 0;
+                };
+
+                // 执行者玩家帧访问器（越界/缺行时返回 nullptr）。
+                auto frameAt = [&](EntityId actor, Tick t) -> const PlayerSnapshot* {
+                    if (actor == 0 || actor > builds.size()) return nullptr;
+                    const PlayerBuild& pb = builds[static_cast<std::size_t>(actor - 1)];
+                    if (t >= pb.frames.size()) return nullptr;
+                    return &pb.frames[t];
+                };
+
+                // 判定执行者是否在 [begin, end) 内死亡；返回死亡 tick（未死返回 0）。
+                auto deathTickOf = [&](EntityId actor, Tick begin, Tick end) -> Tick {
+                    for (const KillEvent& k : store.KillEvents()) {
+                        if (k.victim == actor && k.tick >= begin && k.tick < end) return k.tick;
+                    }
+                    return 0;
+                };
+
+                // 判定执行者是否在 [begin, end) 内投掷手雷；返回投掷 tick（未投返回 0）。
+                auto throwTickOf = [&](EntityId actor, Tick begin, Tick end) -> Tick {
+                    for (const EntityStore::LifetimeRecord& lt : store.Lifetimes()) {
+                        if (lt.kind != EntityKind::Grenade) continue;
+                        const GrenadeSpec* gs = store.GrenadeSpecAt(lt.id);
+                        if (!gs) continue;
+                        if (gs->thrower == actor && gs->throwTick >= begin && gs->throwTick < end) {
+                            return gs->throwTick;
+                        }
+                    }
+                    return 0;
+                };
+
+                // 扫描执行者在 [begin, end) 内第一个「位置变化」tick（移动/跳跃打断）。
+                // 基准 = begin 时位置；缺行延续上一个有效值（稀疏趟不误判）。
+                auto moveTickOf = [&](EntityId actor, Tick begin, Tick end) -> Tick {
+                    const PlayerSnapshot* base = frameAt(actor, begin);
+                    if (!base) return 0;
+                    Vec3 ref = base->pos;
+                    Vec3 lastValid = ref;
+                    for (Tick t = begin + 1; t < end; ++t) {
+                        const PlayerSnapshot* s = frameAt(actor, t);
+                        if (!s) continue;
+                        Vec3 p = s->pos;
+                        // 缺行（pos 全 0 且非真实原点）用 lastValid 延续，避免误判
+                        if (p.x == 0.0f && p.y == 0.0f && p.z == 0.0f) { p = lastValid; }
+                        if (p.x != ref.x || p.y != ref.y || p.z != ref.z) return t;
+                        lastValid = p;
+                    }
+                    return 0;
+                };
+
+                // 扫描执行者在 [begin, end) 内第一个「切武器」tick（仅安装有效）。
+                auto switchTickOf = [&](EntityId actor, Tick begin, Tick end) -> Tick {
+                    const PlayerSnapshot* base = frameAt(actor, begin);
+                    if (!base) return 0;
+                    WeaponNum ref = base->weaponNum;
+                    for (Tick t = begin + 1; t < end; ++t) {
+                        const PlayerSnapshot* s = frameAt(actor, t);
+                        if (!s) continue;
+                        if (s->weaponNum != ref) return t;
+                    }
+                    return 0;
+                };
+
+                // ---- 安装：bomb_beginplant ----
+                const int64_t bpN = demo_event_count(h, "bomb_beginplant");
+                for (int64_t i = 0; i < bpN; ++i) {
+                    const Tick begin = static_cast<Tick>(demo_event_tick(h, "bomb_beginplant", i));
+                    const EntityId actor = readActor("bomb_beginplant", i);
+                    C4PhaseInfo a;
+                    a.begin = begin;
+                    a.phase = C4Phase::Planting;
+                    a.actor = actor;
+                    a.hasKit = false;
+                    // 成功：下一个 bomb_planted（容差内）
+                    Tick successTick = 0;
+                    for (const C4Event& e : c4Events) {
+                        if (e.t > begin && e.st == C4Status::Planted) {
+                            if (e.t - begin <= kPlantDuration + 64) { successTick = e.t; }
+                            break;
+                        }
+                    }
+                    // 打断信号（按优先级取最早 tick）
+                    Tick abortTick = 0;
+                    C4AbortReason reason = C4AbortReason::None;
+                    const Tick probeEnd = begin + kPlantDuration;
+                    if (Tick dt = deathTickOf(actor, begin, probeEnd)) {
+                        abortTick = dt; reason = C4AbortReason::Death;
+                    }
+                    if (Tick mt = moveTickOf(actor, begin, probeEnd)) {
+                        if (abortTick == 0 || mt < abortTick) { abortTick = mt; reason = C4AbortReason::Move; }
+                    }
+                    if (Tick st = switchTickOf(actor, begin, probeEnd)) {
+                        if (abortTick == 0 || st < abortTick) { abortTick = st; reason = C4AbortReason::WeaponSwitch; }
+                    }
+                    for (const C4Event& e : c4Events) {
+                        if (e.t > begin && e.t < probeEnd && e.st == C4Status::Dropped) {
+                            if (abortTick == 0 || e.t < abortTick) { abortTick = e.t; reason = C4AbortReason::BombDropped; }
+                        }
+                    }
+                    if (successTick != 0) {
+                        a.end = successTick;
+                        a.succeeded = true;
+                        a.abortReason = C4AbortReason::None;
+                    } else if (abortTick != 0) {
+                        a.end = abortTick;
+                        a.succeeded = false;
+                        a.abortReason = reason;
+                    } else {
+                        a.end = begin + kPlantDuration;
+                        a.succeeded = false;
+                        a.abortReason = C4AbortReason::Timeout;
+                    }
+                    store.AddC4Phase(std::move(a));
+                }
+
+                // ---- 拆除：bomb_begindefuse ----
+                const int64_t bdN = demo_event_count(h, "bomb_begindefuse");
+                for (int64_t i = 0; i < bdN; ++i) {
+                    const Tick begin = static_cast<Tick>(demo_event_tick(h, "bomb_begindefuse", i));
+                    DemoVariant v;
+                    bool hasKit = false;
+                    if (demo_event_field(h, "bomb_begindefuse", i, "haskit", &v) == 1 &&
+                        v.tag == DEMO_VAR_BOOL) {
+                        hasKit = v.value.b != 0;
+                    }
+                    const EntityId actor = readActor("bomb_begindefuse", i);
+                    const Tick duration = hasKit ? kDefuseKit : kDefuseNoKit;
+                    C4PhaseInfo a;
+                    a.begin = begin;
+                    a.phase = C4Phase::Defusing;
+                    a.actor = actor;
+                    a.hasKit = hasKit;
+                    // 成功：下一个 bomb_defused（容差内）
+                    Tick successTick = 0;
+                    for (const C4Event& e : c4Events) {
+                        if (e.t > begin && e.st == C4Status::Defused) {
+                            if (e.t - begin <= duration + 64) { successTick = e.t; }
+                            break;
+                        }
+                    }
+                    // 打断信号（按优先级取最早 tick）
+                    Tick abortTick = 0;
+                    C4AbortReason reason = C4AbortReason::None;
+                    const Tick probeEnd = begin + duration;
+                    if (Tick dt = deathTickOf(actor, begin, probeEnd)) {
+                        abortTick = dt; reason = C4AbortReason::Death;
+                    }
+                    if (Tick mt = moveTickOf(actor, begin, probeEnd)) {
+                        if (abortTick == 0 || mt < abortTick) { abortTick = mt; reason = C4AbortReason::Move; }
+                    }
+                    if (Tick tt = throwTickOf(actor, begin, probeEnd)) {
+                        if (abortTick == 0 || tt < abortTick) { abortTick = tt; reason = C4AbortReason::Throw; }
+                    }
+                    for (const C4Event& e : c4Events) {
+                        if (e.t > begin && e.t < probeEnd && e.st == C4Status::Exploded) {
+                            if (abortTick == 0 || e.t < abortTick) { abortTick = e.t; reason = C4AbortReason::BombExploded; }
+                        }
+                    }
+                    if (successTick != 0) {
+                        a.end = successTick;
+                        a.succeeded = true;
+                        a.abortReason = C4AbortReason::None;
+                    } else if (abortTick != 0) {
+                        a.end = abortTick;
+                        a.succeeded = false;
+                        a.abortReason = reason;
+                    } else {
+                        a.end = begin + duration;
+                        a.succeeded = false;
+                        a.abortReason = C4AbortReason::Timeout;
+                    }
+                    store.AddC4Phase(std::move(a));
+                }
+            }
+
             // C4 实体：整场存活；位置按状态段推算——
-            //   Planted/Defused/Exploded → 钉在 plantPos；
-            //   Carried/Dropped → 携带者（或掉落者）当时的玩家位置；
+            //   Planted/Defused/Exploded → 钉在「本次 plant」的 plantPos（e.plantPos）；
+            //   Carried → 每 tick 跟随当前携带者（携带者实时移动，不能只在
+            //     pickup 事件 tick 取一次位置，否则携带期间 C4 冻结在 pickup 点）；
+            //   Dropped → 掉落者当时位置（落地后静止，取一次即可）；
             //   事件前 → (0,0,0)（前端按 Carried 跟随携带者，不用此值）。
             {
                 std::vector<TransformSnapshot> c4Frames;
                 c4Frames.reserve(nTicks);
                 std::size_t ei = 0;
                 Vec3 cur{};
+                EntityId curCarrier = 0;   // 当前携带者（bomb_pickup 设置、plant/drop 清除）
                 for (Tick t = 0; t < nTicks; ++t) {
                     while (ei < c4Events.size() && c4Events[ei].t == t) {
                         const C4Event& e = c4Events[ei];
                         if (e.st == C4Status::Planted || e.st == C4Status::Defused ||
                             e.st == C4Status::Exploded) {
-                            cur = spec.plantPos;
-                        } else if (e.carrier != 0) {
-                            const PlayerBuild& pb =
-                                builds[static_cast<std::size_t>(e.carrier - 1)];
-                            if (t < pb.frames.size()) cur = pb.frames[t].pos;
+                            cur = e.plantPos;
+                            curCarrier = 0;
+                        } else if (e.st == C4Status::Carried) {
+                            curCarrier = e.carrier;
+                            if (e.carrier != 0) {
+                                const PlayerBuild& pb =
+                                    builds[static_cast<std::size_t>(e.carrier - 1)];
+                                if (t < pb.frames.size()) cur = pb.frames[t].pos;
+                            }
+                        } else if (e.st == C4Status::Dropped) {
+                            curCarrier = 0;
+                            if (e.carrier != 0) {
+                                const PlayerBuild& pb =
+                                    builds[static_cast<std::size_t>(e.carrier - 1)];
+                                if (t < pb.frames.size()) cur = pb.frames[t].pos;
+                            }
                         }
                         ++ei;
+                    }
+                    // Carried 段：每 tick 跟随携带者实时位置（携带者可能跨多个 tick 移动）
+                    if (curCarrier != 0) {
+                        const PlayerBuild& pb =
+                            builds[static_cast<std::size_t>(curCarrier - 1)];
+                        if (t < pb.frames.size()) cur = pb.frames[t].pos;
                     }
                     c4Frames.push_back(TransformSnapshot{cur, ViewAngle{}});
                 }
@@ -582,6 +869,7 @@ public:
         }
 
         // ---- 4. 灌入玩家（数据在本地缓冲里齐了再一次性进 store）----
+        if (onProgress) onProgress(LoadStage::Filling, LoadStep::Finalize);
         const Tick end = meta.maxTick + 1;
         for (int64_t i = 0; i < rosterN; ++i) {
             const EntityId id = static_cast<EntityId>(i + 1);
@@ -589,7 +877,9 @@ public:
                             std::move(builds[static_cast<std::size_t>(i)].frames));
         }
 
-        if (onProgress) onProgress(LoadStage::Done, 100);
+        // 注意：这里【不能】onProgress(Done) —— Done 必须由 DemoLoaderNode 在
+        // meta 写回之后设置，否则会出现「done=true 但 meta 未写回」的窗口
+        // （实测 Python 轮询每次踩中：done 已 true 而读 meta 全空）。
         return true;
     }
 
@@ -609,6 +899,8 @@ private:
     static constexpr const char* ARMOR_COL = "CCSPlayerPawn.m_ArmorValue";
     static constexpr const char* DUCK_COL =
         "CCSPlayerPawn.CCSPlayer_MovementServices.m_flDuckAmount";
+    static constexpr const char* DEFUSER_COL =
+        "CCSPlayerPawn.CCSPlayer_ItemServices.m_bHasDefuser";
 
     /// grenade_type 字符串 → 枚举（maps.rs:1180 的 parser 产出值）。
     static GrenadeKind GrenadeKindOf(const std::string& type) {
