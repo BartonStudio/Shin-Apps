@@ -486,6 +486,22 @@ body.is-watching .titlebar::after {
   height: 100%;
 }
 
+/* ---- 第一人称准星（居中，默认隐藏，POV 视角时由 JS 加 is-visible） ---- */
+.crosshair {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 40px;
+  height: 40px;
+  z-index: 5;
+  pointer-events: none;
+  display: none;
+}
+.crosshair.is-visible {
+  display: block;
+}
+
 /* ---- 顶部比分条 ---- */
 .scorebar {
   position: absolute;
@@ -549,6 +565,10 @@ body.is-watching .titlebar::after {
   font-family: var(--mono);
   font-size: 22px;
   color: var(--ink);
+}
+/* C4 已安放：炸弹倒计时变红 */
+.scorebar__timer.is-bomb {
+  color: #e81123;
 }
 .scorebar__round {
   position: absolute;
@@ -722,19 +742,21 @@ span.killfeed__weapon {
 .player-card--dead .player-card__name {
   color: rgba(14, 14, 14, 0.55);
 }
-/* 阵亡武器掉落提示位（util 槽下的小字）暂缺：道具数据来自 P4 实体层 */
-.player-card__util {
+/* 手里道具图标（动态生成）：HE/Flash/Smoke/Molotov/Decoy，有数量才显示 */
+.player-card__utils {
   position: absolute;
-  top: 28px;
+  top: 30px;
+  display: flex;
+  gap: 3px;
+}
+.player-card--t .player-card__utils { right: 16px; }  /* 血条/护甲 16..156，道具放 160..232，不压条 */
+.player-card--ct .player-card__utils { left: 16px; }  /* CT 侧对称：血条/护甲 92..232，道具放 16..88 */
+.player-card__util {
   width: 12px;
   height: 13px;
-  border-radius: 2px;
-  background: rgba(14, 14, 14, 0.30);
+  opacity: 0.85;
+  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.18));
 }
-.player-card--t .player-card__util { right: 72px; }
-.player-card--t .player-card__util + .player-card__util { right: 54px; }
-.player-card--ct .player-card__util { left: 72px; }
-.player-card--ct .player-card__util + .player-card__util { left: 54px; }
 
 /* ---- 底部控制栏 ---- */
 .controlbar {
@@ -758,34 +780,56 @@ span.killfeed__weapon {
   border-radius: 2px;
   background: rgba(14, 14, 14, 0.20);
 }
-.controlbar__parsed {
-  position: absolute;
-  left: 360px;
-  width: 388px;
-  top: 0;
-  height: 4px;
-  background: rgba(14, 14, 14, 0.40);
-}
 .controlbar__played {
   position: absolute;
   left: 0;
-  width: 360px;
+  width: 0;
   top: 0;
   height: 4px;
   border-radius: 2px;
   background: rgba(14, 14, 14, 0.60);
 }
+/* 回合起始刻度点容器（覆盖整条时间轴，点绝对定位；不拦截进度条点击） */
+.controlbar__rounds {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.controlbar__round-dot {
+  position: absolute;
+  top: 50%;
+  width: 3px;
+  height: 3px;
+  margin-left: -1.5px;
+  border-radius: 50%;
+  background: rgba(14, 14, 14, 0.45);
+  transform: translateY(-50%);
+}
+.controlbar__prev {
+  position: absolute;
+  left: 22px;
+  top: 27px;
+  font-size: 12px;
+  color: var(--ink);
+}
 .controlbar__play {
   position: absolute;
-  left: 24px;
+  left: 56px;
   top: 26px;
   font-family: var(--mono);
   font-size: 14px;
   color: var(--ink);
 }
+.controlbar__next {
+  position: absolute;
+  left: 90px;
+  top: 27px;
+  font-size: 12px;
+  color: var(--ink);
+}
 .controlbar__speed {
   position: absolute;
-  left: 64px;
+  left: 122px;
   top: 29px;
   font-family: var(--mono);
   font-size: 11px;
@@ -802,12 +846,20 @@ span.killfeed__weapon {
   color: var(--ink);
 }
 
-/* 播放/暂停、倍速、视角、进度条：可点击区域（功能后续接入，先给可点光标提示） */
+/* 播放/暂停、倍速、视角、上下回合、进度条：可点击区域 */
 .controlbar__play,
 .controlbar__speed,
 .controlbar__pov,
+.controlbar__prev,
+.controlbar__next,
 .controlbar__timeline {
   cursor: pointer;
+}
+/* 上下回合：边界处置灰禁用 */
+.controlbar__prev.is-disabled,
+.controlbar__next.is-disabled {
+  opacity: 0.3;
+  cursor: default;
 }
 
 /* ---- 从屏幕边缘飞入动画（进入 Watch View 时触发） ---- */
@@ -954,5 +1006,57 @@ body.is-hud-hidden .titlebar::after {
 .esc-btn--exit:hover {
   background: rgba(232, 17, 35, 0.16);
   color: #e81123;
+}
+
+/* ---- 小地图弹窗（ESC 菜单 MAP 打开）----
+   居中浮于播放视图之上，铺当前地图 overview 雷达图，每拍把玩家位置
+   画成带 ID 的点；右上角关闭按钮。z-index 高于 esc-menu（60），
+   ESC 键优先关闭它（见 main.js keydown 处理）。 */
+.minimap-window {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 70;
+  padding: 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.94);
+  box-shadow: 0 14px 44px rgba(0, 0, 0, 0.28);
+}
+.minimap-window[hidden] {
+  display: none;
+}
+.minimap-title {
+  margin-bottom: 10px;
+  text-align: center;
+  font-family: var(--mono);
+  font-size: 12px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--ink);
+}
+.minimap-close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+.minimap-close:hover {
+  background: rgba(232, 17, 35, 0.16);
+  color: #e81123;
+}
+.minimap-canvas {
+  display: block;
+  border-radius: 8px;
+  background: #0c1014;
 }
 

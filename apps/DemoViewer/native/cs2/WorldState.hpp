@@ -58,7 +58,7 @@ public:
     /// grenadePaths：全量投掷物静态轨迹（spec 不随 tick 变，前端在投掷物
     /// 实体集合变化时拉取一次，画轨迹线/烟球/火区）。
     bool ReadData(iobject::DataChannelView channel, iobject::DataReceiver receiver) const {
-        if (channel == "snapshot") return ReadSnapshot(receiver);
+        if (channel == "snapshot") return SnapshotAt(store_->CurrentTick(), receiver);
         if (channel == "grenadePaths") return ReadGrenadePaths(receiver);
         return false;
     }
@@ -76,6 +76,16 @@ public:
             result(iobject::ByteView{});
             return true;
         }
+        if (method == "SnapshotAt") {
+            // 前端本地时钟驱动：按指定 tick 拉全量世界快照（纯只读、不走游标、
+            // 不发信号）。args = msgpack 无符号 tick。
+            auto j = nlohmann::json::from_msgpack(args.begin(), args.end());
+            if (j.is_number_unsigned()) {
+                SnapshotAt(static_cast<Tick>(j.get<std::uint32_t>()), result);
+                return true;
+            }
+            return false;
+        }
         return false;
     }
 
@@ -88,12 +98,11 @@ public:
     iobject::IRuntimeObject* entities() const { return entities_; }
 
 private:
-    /// 当前游标时刻的世界快照：在场玩家（位姿/武器/KDA/经济）+ 存活短命实体
+    /// 指定 tick 时刻的世界快照：在场玩家（位姿/武器/KDA/经济）+ 存活短命实体
     /// + 最近击杀。team 编码：0=None 1=CT 2=T；kind：0=Player 1=Weapon
     /// 2=Grenade 3=C4（EntityKind 原值）。killer/victim 只给 id，
     /// 前端用 snapshot.players 的 id→name 映射还原名字。
-    bool ReadSnapshot(iobject::DataReceiver receiver) const {
-        const Tick tick = store_->CurrentTick();
+    bool SnapshotAt(Tick tick, iobject::DataReceiver receiver) const {
         const auto ws = store_->SnapshotAt(tick);
 
         nlohmann::json players = nlohmann::json::array();
@@ -113,6 +122,11 @@ private:
                 {"assists", p.snap->assists}, {"money", p.snap->money},
                 {"clipAmmo", p.snap->clipAmmo},
                 {"reserveMagazines", p.snap->reserveMagazines},
+                {"duck", p.snap->duck},
+                {"hasDefuser", p.snap->hasDefuser},
+                {"utilCounts", std::vector<int>{p.snap->utilCounts[0], p.snap->utilCounts[1],
+                                                p.snap->utilCounts[2], p.snap->utilCounts[3],
+                                                p.snap->utilCounts[4]}},
             });
         }
 
@@ -134,13 +148,23 @@ private:
                 }
             }
             // C4：状态机当前态（C4Status：0 Carried 1 Dropped 2 Planted 3 Defused
-            // 4 Exploded）；Planted 后前端用 explodeTick 算倒计时。
+            // 4 Exploded）；explodeTick 按 tick 历史化（C4Spec 是整场单例，
+            // 直接给会读到未来回合的爆炸终点——实测播放历史 plant 显示 25:11）。
             else if (e.kind == EntityKind::C4) {
                 if (const C4Spec* cs = store_->C4SpecAt(e.id)) {
+                    // C4 动作相位（安装中/拆除中进度条），前端直接读、无需二次加工。
+                    const auto phase = store_->C4PhaseAt(tick);
                     entry["c4"] = {
                         {"status", static_cast<int>(store_->C4StatusAt(e.id, tick))},
                         {"carrier", cs->carrier},
-                        {"explodeTick", cs->explodeTick},
+                        {"explodeTick", store_->C4ExplodeTickAt(e.id, tick)},
+                        {"phase", {
+                            {"state", static_cast<int>(phase.phase)},
+                            {"actor", phase.actor},
+                            {"progress", phase.progress},
+                            {"remainingSec", phase.remainingSec},
+                            {"hasKit", phase.hasKit},
+                        }},
                     };
                 }
             }
@@ -175,17 +199,61 @@ private:
         }
 
         // 比分：截至当前 tick 已分出胜负的回合数（HUD 比分条实时跟随）。
+        // 判断边界用 liveEndTick（round_end 事件时刻 = 胜负已定），而非 endTick
+        // （= 下一回合开始前一刻）——否则结算间隙里比分迟迟不出（视觉上「比分没更新」）。
         std::uint16_t ctWins = 0, tWins = 0;
         for (const RoundSpan& r : store_->Rounds()) {
-            if (r.endTick > tick) break;
+            if (r.liveEndTick == 0 || r.liveEndTick > tick) continue;
             if (r.winnerTeam == 2) ++tWins;
             else if (r.winnerTeam == 3) ++ctWins;
+        }
+
+        // 计时器（下沉到 native，前端只读不再算）：当前 tick 应显示的剩余秒数 + 模式。
+        // 优先级：C4 已安放 → 炸弹倒计时（bomb）；否则按回合阶段（freeze/live/over）。
+        // TICKRATE 固定 64（与 DemoLoader 的 durationSec = maxTick/64 同源）。
+        constexpr double kTickRate = 64.0;
+        constexpr double kRoundTimeSec = 115.0;   // CS2 竞技回合时长 1:55（demo 事件无此字段）
+        std::string timerMode = "over";
+        double timerSec = 0.0;
+
+        // C4 Planted → 炸弹倒计时（爆炸终点按 tick 历史化，见 C4ExplodeTickAt；
+        // 返回 0 = 无生效中的 plant，兜底走回合计时）。
+        const Tick explodeAt = store_->C4ExplodeTickAt(kC4EntityId, tick);
+        if (explodeAt > tick && store_->C4StatusAt(kC4EntityId, tick) == C4Status::Planted) {
+            timerMode = "bomb";
+            timerSec = static_cast<double>(explodeAt - tick) / kTickRate;
+        } else if (round.is_object()) {
+            const Tick liveStart = round["liveStartTick"].get<Tick>();
+            const Tick liveEnd = round["liveEndTick"].get<Tick>();
+            if (tick < liveStart) {
+                // 准备阶段（冻结）：准备倒计时
+                timerMode = "freeze";
+                timerSec = static_cast<double>(liveStart - tick) / kTickRate;
+            } else if (liveEnd == 0 || tick < liveEnd) {
+                // 开打阶段：1:55 回合倒计时（liveEnd 缺失时按满时长倒数）
+                timerMode = "live";
+                timerSec = kRoundTimeSec - static_cast<double>(tick - liveStart) / kTickRate;
+            } else {
+                // 结算阶段（round_end 之后）：归零
+                timerMode = "over";
+                timerSec = 0.0;
+            }
+        }
+
+        // 整场回合起始 tick 列表（供前端进度条画回合刻度标记，快速切回合）。
+        // 数据量小（~22 项），每帧随快照带一次无感。
+        nlohmann::json rounds = nlohmann::json::array();
+        for (const RoundSpan& r : store_->Rounds()) {
+            rounds.push_back({{"index", r.index}, {"startTick", r.startTick}});
         }
 
         SendBytes(EncodeMsgPack(nlohmann::json{
             {"tick", tick},
             {"maxTick", store_->MaxTick()},
             {"round", std::move(round)},
+            {"rounds", std::move(rounds)},
+            {"timerMode", timerMode},
+            {"timerSec", timerSec},
             {"score", {{"t", tWins}, {"ct", ctWins}}},
             {"players", std::move(players)},
             {"entities", std::move(entities)},
@@ -213,12 +281,15 @@ private:
             if (!gs) continue;
             nlohmann::json traj = nlohmann::json::array();
             for (const Vec3& p : gs->trajectoryPoints) traj.push_back(ToJson(p));
+            nlohmann::json ticks = nlohmann::json::array();
+            for (const Tick t : gs->trajectoryTicks) ticks.push_back(t);
             nlohmann::json fire = nlohmann::json::array();
             for (const Vec3& p : gs->fireArea) fire.push_back(ToJson(p));
             paths[std::to_string(id)] = {
                 {"sub", static_cast<int>(gs->kind)},
                 {"thrower", gs->thrower},
                 {"trajectory", std::move(traj)},
+                {"trajectoryTicks", std::move(ticks)},
                 {"radius", gs->effectRadius},
                 {"fireArea", std::move(fire)},
             };

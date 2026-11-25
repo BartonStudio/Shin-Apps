@@ -1,6 +1,7 @@
 import './style.css';
 import { initIObjectBridge, invokeWindow, subscribeHostEvents } from './iobject.js';
 import { loadDemoSession } from './demo-session.js';
+import { openMinimap, closeMinimap, updateMinimap, isMinimapOpen } from './watch-minimap.js';
 
 // M1 验证入口（仅 dev）：控制台 __playerDev.open() 打开 3D 空场景。
 // 生产构建不会打进来；M2 接入正式播放流程后删除。
@@ -21,7 +22,7 @@ if (import.meta.env.DEV) {
 // 初始化界面（单步骤）：只显示固定文案 "Initializing"，等待该时长后确认 iobject 桥并切屏。
 const STEP_MS = 500;
 
-// 加载 .dem 时的阶段文案（进度来自 native Loader 的 progress 通道）。
+// 加载 .dem 时的进度点：保持 4 个粗阶段（idle / parsing / filling / done）。
 // 索引对应底部进度点，stage 顺序与 LoadStage 一致。
 const LOADING_STEPS = [
   'Loading demo',
@@ -37,6 +38,20 @@ const STAGE_TEXT = {
   filling: 'Building scoreboard',
   done: 'Preparing replay',
   error: 'Parse failed',
+};
+
+// Filling 阶段的内部子步骤文案（对应 native LoadStep::* 标签）。
+// 进度点仍是 4 个（filling 恒为第 2 点），但这些文案在 filling 内部逐条切换，
+// 让用户知道当前具体卡在哪个子步骤。
+const STEP_TEXT = {
+  roster: 'Reading player roster',
+  'player-frames': 'Building player frames',
+  'kill-events': 'Replaying kills',
+  rounds: 'Laying out rounds',
+  'ground-weapons': 'Placing dropped weapons',
+  grenades: 'Tracing grenades',
+  c4: 'Reconstructing bomb',
+  finalize: 'Assembling entities',
 };
 
 const initializingScreen = document.querySelector('#screen-initializing');
@@ -453,7 +468,7 @@ function fillLoadedCard(session, path) {
   if (loadedFileName) loadedFileName.textContent = basename(path).toUpperCase();
 
   const sizeEl = document.querySelector('#loaded-file-size');
-  if (sizeEl) sizeEl.textContent = formatBytes(meta.fileSize);
+  if (sizeEl) sizeEl.textContent = formatBytes(meta.fileSizeBytes);
 
   const scoreEl = document.querySelector('#loaded-file-score');
   if (scoreEl) {
@@ -502,7 +517,13 @@ async function loadDemo(path) {
   try {
     const session = await loadDemoSession(path, (p) => {
       const stage = p.stage || 'parsing';
-      setLoadingText(STAGE_TEXT[stage] ?? 'Loading', STAGE_INDEX[stage] ?? 0);
+      // 有细步骤标签时文案跟随子步骤走，但进度点仍按粗阶段（filling 恒为第 2 点）。
+      const stepText = p.step ? STEP_TEXT[p.step] : null;
+      if (stepText) {
+        setLoadingText(stepText, STAGE_INDEX[stage] ?? 0);
+      } else {
+        setLoadingText(STAGE_TEXT[stage] ?? 'Loading', STAGE_INDEX[stage] ?? 0);
+      }
     });
     currentSession = session;
     fillLoadedCard(session, path);
@@ -521,24 +542,46 @@ document.querySelector('#btn-cancel-loaded')?.addEventListener('click', () => sh
 
 let world = null;         // player/world.js 实例（首次进图时懒加载）
 let worldLoading = null;  // 进行中的加载 Promise（防重复进入）
-let playbackFeedClose = null; // 回放数据流关闭句柄（重进观看页时重建）
+let playbackFeed = null;  // 回放数据流句柄 { close, control }（重进观看页时重建）
 let watchHud = null;      // watch-hud.js 控制器（控制条 + 动态 HUD + KillFeed）
 
 /** 接通回放数据流：节拍 → 实体层位姿 + HUD（比分/计时/击杀流/进度条）。 */
 async function startPlaybackFeed() {
   const { openPlaybackFeed } = await import('./playback-feed.js');
   const { createWatchHud } = await import('./watch-hud.js');
+  const { createPovController } = await import('./pov-controller.js');
   const layer = world.attachEntities();
   if (!watchHud) {
     watchHud = createWatchHud();
     watchHud.bindControls();
   }
+  // POV 视角控制器：snapshot→sample 适配 + 第一人称/观战跟随（PRD F5 / P4b）。
+  // 相机对象由 world.player.camera 复用，这里每次进图重建适配层并注入 HUD。
+  const pov = createPovController(world);
+  watchHud.setPov(pov);
   watchHud.setMapName(currentSession?.meta?.mapName);
-  if (playbackFeedClose) playbackFeedClose();
-  playbackFeedClose = await openPlaybackFeed((snap, state) => {
+  watchHud.setRounds(currentSession?.summary?.roundSpans || []);
+  if (playbackFeed) playbackFeed.close();
+  playbackFeed = await openPlaybackFeed((snap, state) => {
+    // [diag] 各子步骤计时，定位慢帧卡在 entity / hud / pov / minimap 哪一步
+    const _t = performance.now();
     layer.update(snap);
+    const _t1 = performance.now();
+    layer.setSelfId(pov.followedId());  // 第一人称隐藏自己的模型（原版 isSelf 处理）
     watchHud.update(snap, state);
-  });
+    const _t2 = performance.now();
+    pov.feed(snap);
+    const _t3 = performance.now();
+    updateMinimap(snap);
+    const _t4 = performance.now();
+    const [a, b, c, d] = [_t1 - _t, _t2 - _t1, _t3 - _t2, _t4 - _t3];
+    const worst = Math.max(a, b, c, d);
+    if (worst > 8) {
+      // [diag] 用可序列化字符串（CDP console 事件能直接读到数值）
+      console.warn(`[feed][diag] 渲染步骤慢 tick=${snap.tick} entity=${(a * 10 | 0) / 10} hud=${(b * 10 | 0) / 10} pov=${(c * 10 | 0) / 10} minimap=${(d * 10 | 0) / 10}`);
+    }
+  }, { maxTick: currentSession?.meta?.maxTick });
+  watchHud.setPlayback(playbackFeed.control);
 }
 
 async function enterWatch() {
@@ -597,11 +640,13 @@ document.querySelector('#btn-open-demo')?.addEventListener('click', () => {
  * 观看界面 · ESC 调试菜单 + 电影裁剪模式
  *   · ESC：开关调试菜单（仅 Watch View 下）。
  *   · CROP：切换电影裁剪模式（上下黑边 → 2.35:1 宽银幕）。
+ *   · MAP：播放视图中间弹出小地图（玩家位置点 + ID 验证）。
  *   · EXIT：退出观看，回到 File Loaded。
  * 菜单按钮横向排布，EXIT 位于 CROP 右侧（与 Figma 骨架约定一致）。
  * -------------------------------------------------------------------- */
 const escMenu = document.querySelector('#esc-menu');
 const btnCrop = document.querySelector('#btn-crop');
+const btnMap = document.querySelector('#btn-map');
 const btnExit = document.querySelector('#btn-exit');
 
 function setEscMenu(open) {
@@ -643,6 +688,11 @@ window.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
   // 初始化屏/拦截屏里不放菜单；其余屏（empty/loaded/watch）都允许打开。
   if (currentScreenName === 'initializing' || currentScreenName === 'blocked') return;
+  // 小地图打开时，ESC 先关小地图（避免菜单被盖在小地图后面）。
+  if (isMinimapOpen()) {
+    closeMinimap();
+    return;
+  }
   setEscMenu(!escMenu?.classList.contains('is-open'));
 });
 
@@ -651,11 +701,32 @@ btnCrop?.addEventListener('click', () => {
   setEscMenu(false); // 点击后关闭菜单，便于观察裁剪效果
 });
 
+btnMap?.addEventListener('click', () => {
+  setEscMenu(false);
+  const mapName = currentSession?.meta?.mapName;
+  const status = document.querySelector('#watch-status');
+  openMinimap(mapName)
+    .then(() => {
+      // 打开成功：清掉上次可能的错误提示，避免残留
+      if (status) { status.hidden = true; status.textContent = ''; }
+    })
+    .catch((err) => {
+      console.warn('[DemoViewer] 打开小地图失败:', err.message);
+      if (status) {
+        status.hidden = false;
+        status.textContent = String(err.message).toUpperCase();
+      }
+    });
+});
+
 btnExit?.addEventListener('click', () => {
   setEscMenu(false);
   setCinema(false);
-  // 退出观看：暂停渲染（地图世界留在内存，再次进图秒开）
+  closeMinimap();
+  // 退出观看：暂停前端播放时钟与渲染（地图世界留在内存，再次进图秒开），相机归位 FREE
+  playbackFeed?.control.pause();
   world?.pause();
+  world?.player?.camera?.setFree();
   show('loaded');
 });
 
@@ -668,6 +739,8 @@ if (import.meta.env.DEV) {
     enterWatch: () => enterWatch(),
     get session() { return currentSession; },
     get world() { return world; },
+    // [diag] 暴露前端本地时钟 control，供 CDP seek/play 定位渲染慢帧（测完删）
+    get playbackControl() { return playbackFeed?.control; },
   };
 }
 

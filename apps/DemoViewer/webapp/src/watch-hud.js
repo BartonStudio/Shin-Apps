@@ -10,31 +10,13 @@
 // Playback 命令走 IObject Invoke（Play/Pause/SetSpeed/Seek），与 P0 时钟同源。
 // =============================================================================
 
-import { decode, encode } from '@msgpack/msgpack';
-import { getClient, initIObjectBridge } from './iobject.js';
-
 const SPEED_STEPS = [1, 2, 4, 0.5];
-const TICKRATE = 64;          // 与 native 时钟一致（demo 固定 64）
-const ROUND_TIME_SEC = 115;   // CS2 竞技回合时长 1:55（demo 事件无此字段，按规则写死）
 const KILLFEED_ROWS = 5;
 
-let playbackNode = null;
-async function playback() {
-  if (!playbackNode) {
-    await initIObjectBridge();
-    const client = getClient();
-    if (!client) throw Error('IObject 未连接');
-    playbackNode = await client.root.getChildItem('Playback');
-  }
-  return playbackNode;
-}
-
-async function readState(node) {
-  try {
-    return decode(await node.readData('state'));
-  } catch {
-    return null;
-  }
+// 播放控制句柄由 main.js 经 setPlayback 注入（前端本地时钟，见 playback-feed.js）。
+let control = null;
+function setPlayback(ctrl) {
+  control = ctrl;
 }
 
 function fmtClock(sec) {
@@ -110,17 +92,25 @@ export function createWatchHud() {
     rosterCT: $('.watch-roster--ct'),
     timeline: $('.controlbar__timeline'),
     played: $('.controlbar__played'),
+    prev: $('.controlbar__prev'),
+    next: $('.controlbar__next'),
     play: $('.controlbar__play'),
     speed: $('.controlbar__speed'),
     pov: $('.controlbar__pov'),
+    rounds: $('.controlbar__rounds'),
+    crosshair: $('#crosshair'),
   };
 
   let speedIndex = 0;
   let scrubbing = false;    // 拖拽进度条期间暂停覆盖 played 宽度
   let lastMaxTick = 0;
   let lastPlaying = null;
+  let lastTick = 0;
+  let roundSpans = [];      // 每回合区间 [{index,startTick,endTick,liveStartTick}]（summary.roundSpans）
+  let marksRendered = false;
   let rosterKey = '';       // 名册结构指纹（id/team/teamSlot），换边或人数变化才重建 DOM
   let rosterCards = new Map(); // id -> { card, nameEl, hpFill, armorFill }
+  let pov = null;           // POV 控制器（main.js 经 setPov 注入；点击名册/控制条触发切视角）
 
   // ------------------------------------------------------------- 名册（左右面板）
 
@@ -130,7 +120,25 @@ export function createWatchHud() {
     '<img class="player-card__weapon" alt="">' +
     '<span class="player-card__hp"><span class="player-card__hp-fill"></span></span>' +
     '<span class="player-card__armor"><span class="player-card__armor-fill"></span></span>' +
-    '<span class="player-card__util"></span><span class="player-card__util"></span>';
+    '<span class="player-card__utils"></span>';
+
+  // 道具槽顺序：HE / Flash / Smoke / Molotov / Decoy（对齐 native utilCounts[0..4]）
+  const UTIL_ICONS = ['hegrenade', 'flashbang', 'smokegrenade', 'molotov', 'decoy'];
+
+  /** 按手里道具数量渲染道具图标（有才有，无则留空）。 */
+  function renderUtils(c, p) {
+    const counts = p.utilCounts ?? [];
+    let html = '';
+    for (let i = 0; i < UTIL_ICONS.length; i++) {
+      const n = counts[i] ?? 0;
+      if (n <= 0) continue;
+      html += `<img class="player-card__util" src="/icons/weapons/${UTIL_ICONS[i]}.svg" alt="" title="${n}">`;
+    }
+    if (c.utilsKey !== html) {
+      c.utilsKey = html;
+      c.utilsEl.innerHTML = html;
+    }
+  }
 
   function rebuildRoster(snap) {
     rosterCards = new Map();
@@ -146,12 +154,17 @@ export function createWatchHud() {
       card.className = `player-card player-card--${side}`;
       card.innerHTML = CARD_HTML;
       (side === 't' ? els.rosterT : els.rosterCT).appendChild(card);
+      // 点击玩家卡切视角（PRD F5）：第一人称跟随该玩家。pov 经 setPov 注入，
+      // 闭包在点击时才解引用，晚于本次 rebuild 注入也安全。
+      card.addEventListener('click', () => pov?.followPlayer(p.id));
       rosterCards.set(p.id, {
         card,
         nameEl: card.querySelector('.player-card__name'),
         weaponEl: card.querySelector('.player-card__weapon'),
         hpFill: card.querySelector('.player-card__hp-fill'),
         armorFill: card.querySelector('.player-card__armor-fill'),
+        utilsEl: card.querySelector('.player-card__utils'),
+        utilsKey: '',
       });
     }
   }
@@ -187,40 +200,29 @@ export function createWatchHud() {
       c.card.classList.toggle('player-card--dead', dead);
       c.hpFill.style.transform = `scaleX(${dead ? 0 : clamp01(p.health)})`;
       c.armorFill.style.transform = `scaleX(${dead ? 0 : clamp01(p.armor)})`;
+      renderUtils(c, p);
     }
   }
 
   // ---------------------------------------------------------------- HUD 更新
 
   function updateTimer(snap) {
+    // 计时器下沉到 native：剩余秒数 + 模式由 SnapshotAt 直接给（timerSec/timerMode），
+    // 前端只读不再算。bomb 模式红色高亮，其余按 freeze/live/over 正常显示。
+    const isBomb = snap.timerMode === 'bomb';
+    els.timer.classList.toggle('is-bomb', isBomb);
+    els.timer.textContent = fmtClock(snap.timerSec ?? 0);
     const r = snap.round;
-    if (!r) {
-      els.timer.textContent = '0:00';
-      els.round.textContent = 'ROUND —';
-      return;
-    }
-    const tick = snap.tick;
-    const liveStart = r.liveStartTick;
-    const liveEnd = r.liveEndTick || 0;
-    let remain;
-    if (tick < liveStart) {
-      // 准备阶段（冻结）：准备倒计时
-      remain = (liveStart - tick) / TICKRATE;
-    } else if (!liveEnd || tick < liveEnd) {
-      // 开打阶段：1:55 回合倒计时（liveEnd 缺失时按满时长倒数）
-      remain = ROUND_TIME_SEC - (tick - liveStart) / TICKRATE;
-    } else {
-      // 结算阶段（round_end 之后）：归零
-      remain = 0;
-    }
-    els.timer.textContent = fmtClock(remain);
-    els.round.textContent = `ROUND ${r.index + 1}`;
+    els.round.textContent = r ? `ROUND ${r.index + 1}` : 'ROUND —';
   }
 
   function updateKillfeed(snap) {
     const nameOf = new Map(snap.players.map((p) => [p.id, p]));
     const rows = [];
-    for (const k of snap.recentKills.slice(-KILLFEED_ROWS).reverse()) {
+    // recentKills 由 native RecentKills 返回「最新在前」（从 killEvents_ 逆序遍历），
+    // 取前 KILLFEED_ROWS 条即为最近击杀，且首条最新、自然排在最上面。
+    // 之前误用 slice(-N).reverse()：取的是「最旧 N 条」还把最新一条丢掉了。
+    for (const k of snap.recentKills.slice(0, KILLFEED_ROWS)) {
       const killer = nameOf.get(k.killer);
       const victim = nameOf.get(k.victim);
       const wIcon = weaponIcon(k.weapon);
@@ -251,6 +253,7 @@ export function createWatchHud() {
 
   function updateProgress(snap) {
     lastMaxTick = snap.maxTick || lastMaxTick;
+    if (!marksRendered && lastMaxTick) renderRoundMarks();
     if (scrubbing || !lastMaxTick) return;
     els.played.style.width = `${Math.min(100, (snap.tick / lastMaxTick) * 100)}%`;
   }
@@ -262,8 +265,25 @@ export function createWatchHud() {
     els.play.textContent = playing ? '⏸' : '▶';
   }
 
+  /** 刷新控制条视角按钮文案：FREE / POV NAME（第一人称）/ SPEC NAME（观战）。 */
+  function updatePovLabel() {
+    if (!pov) return;
+    const mode = pov.camera.getMode().kind;
+    const name = pov.followedName();
+    if (mode === 'first') els.pov.textContent = `POV ${name ?? ''}`.trim();
+    else if (mode === 'spectate') els.pov.textContent = `SPEC ${name ?? ''}`.trim();
+    else els.pov.textContent = 'FREE';
+  }
+
+  /** 第一人称准星：仅 first 模式显示，其余隐藏。 */
+  function updateFirstPersonView() {
+    const show = !!pov && pov.camera.getMode().kind === 'first';
+    els.crosshair.classList.toggle('is-visible', show);
+  }
+
   /** feed 每拍调用 */
   function update(snap, state) {
+    if (typeof snap.tick === 'number') lastTick = snap.tick;
     if (snap.score) {
       els.numT.textContent = snap.score.t;
       els.numCT.textContent = snap.score.ct;
@@ -273,30 +293,30 @@ export function createWatchHud() {
     updateKillfeed(snap);
     updateProgress(snap);
     updatePlayIcon(state);
+    updateRoundNav();
+    updatePovLabel();
+    updateFirstPersonView();
   }
 
   // ------------------------------------------------------------- 控制条交互
 
-  /** 进入观看界面即播放（直接 Play，不切换）。 */
+  /** 进入观看界面即播放（本地时钟起表）。 */
   async function play() {
-    const node = await playback();
-    await node.invoke('Play', new Uint8Array(0));
+    control?.play();
   }
 
   async function togglePlay() {
-    const node = await playback();
-    const state = await readState(node);
-    const next = !(state?.playing ?? false);
-    await node.invoke(next ? 'Play' : 'Pause', new Uint8Array(0));
-    // 以 native 实际状态为准刷新（避免与 feed 的状态读回竞态时图标闪回）
-    updatePlayIcon((await readState(node)) ?? { playing: next });
+    if (!control) return;
+    const next = !control.getState().playing;
+    if (next) control.play();
+    else control.pause();
+    updatePlayIcon({ playing: next });
   }
 
   async function cycleSpeed() {
     speedIndex = (speedIndex + 1) % SPEED_STEPS.length;
     const x = SPEED_STEPS[speedIndex];
-    const node = await playback();
-    await node.invoke('SetSpeed', encode(x));
+    control?.setSpeed(x);
     els.speed.textContent = `${x}X`;
   }
 
@@ -304,7 +324,69 @@ export function createWatchHud() {
     if (!lastMaxTick) return;
     const tick = Math.max(0, Math.min(lastMaxTick, Math.round(ratio * lastMaxTick)));
     els.played.style.width = `${ratio * 100}%`;
-    playback().then((n) => n.invoke('Seek', encode(tick >>> 0)));
+    control?.seek(tick);
+  }
+
+  /** 渲染每个回合起始处的刻度点（startTick → 百分比位置）。 */
+  function renderRoundMarks() {
+    marksRendered = true;
+    els.rounds.innerHTML = '';
+    if (!lastMaxTick || !roundSpans.length) return;
+    for (const r of roundSpans) {
+      if (!Number.isFinite(r.startTick)) continue;
+      const pct = Math.min(100, Math.max(0, (r.startTick / lastMaxTick) * 100));
+      const dot = document.createElement('span');
+      dot.className = 'controlbar__round-dot';
+      dot.style.left = `${pct}%`;
+      dot.title = `ROUND ${r.index + 1}`;
+      els.rounds.appendChild(dot);
+    }
+  }
+
+  /** 装载会话完成后由 main.js 传入每回合区间（summary.roundSpans）。 */
+  function setRounds(spans) {
+    roundSpans = Array.isArray(spans) ? spans : [];
+    marksRendered = false;
+    els.rounds.innerHTML = '';
+    updateRoundNav();
+  }
+
+  /** 当前 tick 所在回合下标（最后一个 startTick <= tick）；无则 -1。 */
+  function currentRoundIndex(tick) {
+    let idx = -1;
+    for (let i = 0; i < roundSpans.length; i++) {
+      if (roundSpans[i].startTick <= tick) idx = i;
+      else break;
+    }
+    return idx;
+  }
+
+  function seekToTick(tick) {
+    if (!lastMaxTick) return;
+    const t = Math.max(0, Math.min(lastMaxTick, tick));
+    els.played.style.width = `${(t / lastMaxTick) * 100}%`;
+    control?.seek(t);
+  }
+
+  function prevRound() {
+    const idx = currentRoundIndex(lastTick);
+    if (idx <= 0) return;   // 已在第一回合
+    seekToTick(roundSpans[idx - 1].startTick);
+  }
+
+  function nextRound() {
+    const idx = currentRoundIndex(lastTick);
+    if (idx < 0 || idx >= roundSpans.length - 1) return;   // 已在最后一回合
+    seekToTick(roundSpans[idx + 1].startTick);
+  }
+
+  /** 依据当前回合刷新上一/下一回合按钮的可用态（边界置灰）。 */
+  function updateRoundNav() {
+    const idx = currentRoundIndex(lastTick);
+    const canPrev = roundSpans.length > 0 && idx > 0;
+    const canNext = roundSpans.length > 0 && idx >= 0 && idx < roundSpans.length - 1;
+    els.prev?.classList.toggle('is-disabled', !canPrev);
+    els.next?.classList.toggle('is-disabled', !canNext);
   }
 
   function bindTimeline() {
@@ -333,6 +415,13 @@ export function createWatchHud() {
   function bindControls() {
     els.play.addEventListener('click', () => togglePlay().catch((err) => console.warn('[hud] play 失败:', err.message)));
     els.speed.addEventListener('click', () => cycleSpeed().catch((err) => console.warn('[hud] speed 失败:', err.message)));
+    els.prev.addEventListener('click', () => { if (!els.prev.classList.contains('is-disabled')) prevRound(); });
+    els.next.addEventListener('click', () => { if (!els.next.classList.contains('is-disabled')) nextRound(); });
+    els.pov.addEventListener('click', () => {
+      if (!pov) return;
+      pov.cycleMode();
+      updatePovLabel();
+    });
     bindTimeline();
   }
 
@@ -342,5 +431,5 @@ export function createWatchHud() {
     els.map.textContent = mapName.replace(/^de_/i, '').toUpperCase();
   }
 
-  return { update, bindControls, setMapName, play };
+  return { update, bindControls, setMapName, setRounds, setPov: (p) => { pov = p; }, setPlayback, play };
 }

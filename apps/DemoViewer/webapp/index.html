@@ -76,6 +76,25 @@
     <section id="screen-watch" class="screen screen--watch">
       <div class="watch-viewport"><span id="watch-status">GAME VIEW</span></div>
 
+      <!-- 第一人称准星（默认十字准星，仅 POV/第一人称视角显示，跟随画面居中） -->
+      <div class="crosshair" id="crosshair" aria-hidden="true">
+        <svg viewBox="0 0 40 40" width="40" height="40" xmlns="http://www.w3.org/2000/svg">
+          <g stroke="#000000" stroke-width="4" fill="none" opacity="0.55">
+            <line x1="20" y1="4" x2="20" y2="15" />
+            <line x1="20" y1="25" x2="20" y2="36" />
+            <line x1="4" y1="20" x2="15" y2="20" />
+            <line x1="25" y1="20" x2="36" y2="20" />
+          </g>
+          <g stroke="#00e05a" stroke-width="2.2" fill="none">
+            <line x1="20" y1="4" x2="20" y2="15" />
+            <line x1="20" y1="25" x2="20" y2="36" />
+            <line x1="4" y1="20" x2="15" y2="20" />
+            <line x1="25" y1="20" x2="36" y2="20" />
+          </g>
+          <rect x="18.8" y="18.8" width="2.4" height="2.4" fill="#00e05a" />
+        </svg>
+      </div>
+
       <!-- 顶部比分条 -->
       <div class="scorebar">
         <span class="scorebar__team scorebar__team--t">T</span>
@@ -128,10 +147,12 @@
       <div class="controlbar">
         <div class="controlbar__timeline">
           <span class="controlbar__track"></span>
-          <span class="controlbar__parsed"></span>
+          <span class="controlbar__rounds" aria-hidden="true"></span>
           <span class="controlbar__played"></span>
         </div>
+        <span class="controlbar__prev" title="上一回合">&#9198;</span>
         <span class="controlbar__play">&#9654;</span>
+        <span class="controlbar__next" title="下一回合">&#9197;</span>
         <span class="controlbar__speed">1X</span>
         <span class="controlbar__pov">FREE</span>
       </div>
@@ -158,6 +179,7 @@
     <!-- ESC 菜单：裁剪模式 + 退出（挂在 #app 顶层，任何画面按 ESC 都能呼出） -->
     <div class="esc-menu" id="esc-menu" role="menu">
       <button class="esc-btn" id="btn-crop" type="button" role="menuitem" aria-pressed="false">CROP</button>
+      <button class="esc-btn" id="btn-map" type="button" role="menuitem">MAP</button>
       <button class="esc-btn esc-btn--exit" id="btn-exit" type="button" role="menuitem">EXIT</button>
     </div>
 

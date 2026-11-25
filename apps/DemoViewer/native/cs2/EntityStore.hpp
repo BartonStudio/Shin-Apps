@@ -44,7 +44,10 @@ struct PlayerSnapshot {
     std::uint8_t team = 0;         // 2=T 3=CT 0=未参战（换边/缺席时按帧变）
     std::uint16_t score = 0;       // 记分板分数
     std::uint8_t armor = 0;        // 护甲值
+    bool hasDefuser = false;       // 是否持有拆弹器（CCSPlayerPawn.m_bHasDefuser）
     float duck = 0.0f;             // 0..1 下蹲程度（动画混合）
+    // 手里道具数量（HUD 道具槽）：0=HE 1=Flash 2=Smoke 3=Molotov(含燃烧) 4=Decoy
+    std::uint8_t utilCounts[5] = {0, 0, 0, 0, 0};
 };
 
 /// 通用实体（武器/投掷物/C4）每 tick 快照：只有 transform。
@@ -76,6 +79,18 @@ struct C4Spec {
     Vec3 plantPos{};
     Tick plantTick = 0;
     Tick explodeTick = 0;   // 爆炸 tick（倒计时终点）
+};
+
+/// C4 动作相位记录（安装/拆除的完整过程，含打断原因）。
+/// 前端/GUI 直接读，无需二次加工。稀疏事件表，按 tick 升序。
+struct C4PhaseInfo {
+    Tick begin = 0;             // 动作开始 tick（bomb_beginplant / bomb_begindefuse）
+    Tick end = 0;               // 动作结束 tick（成功或被推断打断）
+    C4Phase phase = C4Phase::None;  // 该动作的相位（Planting / Defusing）
+    EntityId actor = 0;         // 执行者（安放者 / 拆弹者）
+    bool hasKit = false;        // 是否持有拆弹器（仅拆除有效）
+    bool succeeded = false;     // 是否成功（bomb_planted / bomb_defused）
+    C4AbortReason abortReason = C4AbortReason::None;  // 打断原因（succeeded=false 时有效）
 };
 
 /// 玩家的身份信息（整场不变）。
@@ -181,6 +196,37 @@ public:
         c4StatusChanges_[id].emplace_back(tick, status);
     }
 
+    /// C4 动作相位记录，按 tick 升序追加。
+    void AddC4Phase(C4PhaseInfo a) { c4Phases_.push_back(std::move(a)); }
+    const std::vector<C4PhaseInfo>& C4Phases() const { return c4Phases_; }
+
+    /// 查询 tick 时刻的 C4 动作相位快照（供前端进度条直接读）。
+    /// 返回 {phase, actor, progress(0~1), remainingSec, hasKit}。
+    /// phase=Planting/Defusing 表示进行中；aborted/succeeded 的动作在 [begin,end) 外返回 None。
+    struct C4PhaseView {
+        C4Phase phase = C4Phase::None;
+        EntityId actor = 0;
+        float progress = 0.0f;
+        float remainingSec = 0.0f;
+        bool hasKit = false;
+    };
+    C4PhaseView C4PhaseAt(Tick tick) const {
+        for (const auto& a : c4Phases_) {
+            if (a.begin <= tick && tick < a.end) {
+                C4PhaseView v;
+                v.phase = a.phase;
+                v.actor = a.actor;
+                v.hasKit = a.hasKit;
+                const float dur = static_cast<float>(a.end - a.begin);
+                const float elapsed = static_cast<float>(tick - a.begin);
+                v.progress = dur > 0.0f ? (elapsed / dur) : 0.0f;
+                v.remainingSec = dur > 0.0f ? (dur - elapsed) / 64.0f : 0.0f;
+                return v;
+            }
+        }
+        return C4PhaseView{};
+    }
+
     /// 击杀事件（按 tick 升序追加）。
     void AddKillEvent(KillEvent e) { killEvents_.push_back(std::move(e)); }
 
@@ -206,6 +252,7 @@ public:
         grenadeSpecs_.clear();
         c4Specs_.clear();
         c4StatusChanges_.clear();
+        c4Phases_.clear();
         killEvents_.clear();
         rounds_.clear();
         lifetimes_.clear();
@@ -293,6 +340,36 @@ public:
         return result;
     }
 
+    /// tick 时刻生效的 C4 爆炸终点（倒计时终点，按 plant 归属历史化）。
+    /// C4Spec.explodeTick 是整场单例（最后一次 plant 的值），直接给历史回合会读到
+    /// 未来回合的终点（实测显示 25:11）。这里从状态变更表推导：
+    ///   <= tick 的最后一个 Planted 时刻为本次 plant；终点 = 其后第一个
+    ///   Exploded/Defused 变更；变更表没有（demo 截断）则 plant + 40s 兜底。
+    /// 返回 0 = 该 tick 无生效中的 plant（前端不应显示炸弹倒计时）。
+    Tick C4ExplodeTickAt(EntityId id, Tick tick) const {
+        auto it = c4StatusChanges_.find(id);
+        if (it == c4StatusChanges_.end()) return 0;
+        Tick plantTick = 0;
+        bool planted = false;
+        for (const auto& [t, s] : it->second) {
+            if (t > tick) break;
+            if (s == C4Status::Planted) { plantTick = t; planted = true; }
+            else if (s == C4Status::Defused || s == C4Status::Exploded) planted = false;
+        }
+        if (!planted) return 0;
+        // 找本次 plant 的终点：plant 之后、下一个 Planted 之前，第一个 Exploded/Defused。
+        // 关键边界：遇到下一个 Planted 必须停止——否则会把「下一回合（下一次安放）
+        // 之后的爆炸/拆弹」误判为本次 plant 的终点（实测第三回合 plant 未爆/未拆，
+        // 却读到第五回合的爆炸，倒计时错成 5:39）。
+        for (const auto& [t, s] : it->second) {
+            if (t <= plantTick) continue;
+            if (s == C4Status::Planted) break;   // 下一回合的安放：本次 plant 已结束，无爆炸记录
+            if (s == C4Status::Exploded || s == C4Status::Defused) return t;
+        }
+        const Tick fallback = plantTick + 40 * 64;   // 炸弹定时 40s（与解析兜底同源）
+        return fallback > maxTick_ ? maxTick_ : fallback;
+    }
+
     /// 某实体在某 tick 是否存活（未登记或越界返回 false）。
     bool AliveAt(EntityId id, Tick tick) const {
         if (auto it = players_.find(id); it != players_.end()) {
@@ -378,7 +455,7 @@ public:
     }
 
     // =========================================================================
-    // 游标（唯一所有者 PlaybackController 写入，实体节点读时用它查表）
+    // 游标（WorldState 的 snapshot 通道读它；前端本地时钟驱动后 native 侧不再主动写入）
     // =========================================================================
     Tick CurrentTick() const { return currentTick_.load(std::memory_order_acquire); }
     void SetCurrentTick(Tick tick) { currentTick_.store(tick, std::memory_order_release); }
@@ -401,6 +478,7 @@ private:
     std::unordered_map<EntityId, GrenadeSpec> grenadeSpecs_;
     std::unordered_map<EntityId, C4Spec> c4Specs_;
     std::unordered_map<EntityId, std::vector<std::pair<Tick, C4Status>>> c4StatusChanges_;
+    std::vector<C4PhaseInfo> c4Phases_;   // 按 tick 升序（安装/拆除动作相位）
     std::vector<KillEvent> killEvents_;   // 按 tick 升序
     std::vector<RoundSpan> rounds_;       // 按 startTick 升序
     std::vector<LifetimeRecord> lifetimes_;

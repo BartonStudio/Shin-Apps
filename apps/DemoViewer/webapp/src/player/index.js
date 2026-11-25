@@ -77,6 +77,9 @@ export function createPlayer(container, { grid: withGrid = true } = {}) {
   const environment = new SceneEnvironment(scene, renderer);
 
   const camera = new CameraController(renderer.domElement, container.clientWidth / container.clientHeight, 0);
+  // POV 跟随数据：节拍回调（pov-controller.feed）写入，RAF 帧循环消费。
+  // 第一人称/观战模式下 camera.update 用它取位姿；FREE 模式忽略。
+  camera.latestSample = null;
 
   const grid = withGrid ? buildGrid() : null;
   if (grid) scene.add(grid);
@@ -101,17 +104,24 @@ export function createPlayer(container, { grid: withGrid = true } = {}) {
 
   const frame = (now) => {
     if (!running) return;
-    const dt = Math.min((now - last) / 1000, 0.1);
-    last = now;
-    if (!paused) {
-      camera.update(null, dt);
-      environment.update(camera.camera); // 穹顶跟相机 + 太阳摆位（原版 render() 前置逻辑）
-      if (interiorLights.length > 0) {
-        // 只点亮最近 20 盏室内灯（原版 MapLoader.updateInteriorLights）
-        updateInteriorLights(camera.camera.position, interiorLights);
+    try {
+      const dt = Math.min((now - last) / 1000, 0.1);
+      last = now;
+      if (!paused) {
+        camera.update(camera.latestSample, dt);
+        environment.update(camera.camera); // 穹顶跟相机 + 太阳摆位（原版 render() 前置逻辑）
+        if (interiorLights.length > 0) {
+          // 只点亮最近 20 盏室内灯（原版 MapLoader.updateInteriorLights）
+          updateInteriorLights(camera.camera.position, interiorLights);
+        }
+        for (const hook of frameHooks) hook(camera.camera, dt);
+        renderer.render(scene, camera.camera);
       }
-      for (const hook of frameHooks) hook(camera.camera, dt);
-      renderer.render(scene, camera.camera);
+    } catch (err) {
+      // 任一子系统（PVS 剔除 / 角色骨骼矩阵 / WebGL 渲染）抛异常都不应终止整条渲染
+      // 循环，否则 requestAnimationFrame 不再续帧、画面永久冻结且无自愈——这是此前
+      // 「卡住但状态非暂停」的直接诱因之一。跳过本帧，循环继续。
+      console.error('[player] 渲染帧异常（跳过本帧）:', err);
     }
     requestAnimationFrame(frame);
   };
