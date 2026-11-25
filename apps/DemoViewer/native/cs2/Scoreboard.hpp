@@ -57,14 +57,22 @@ private:
         return true;
     }
 
-    /// 整场比分（File Loaded 卡片 / HUD 比分条）：按回合胜方累计
+    /// 整场比分（File Loaded 卡片 / HUD 比分条）：按回合胜方累计。
+    /// roundSpans 顺带把每回合区间暴露给前端（进度条刻度 + 上/下一回合跳转）。
     bool ReadSummary(iobject::DataReceiver receiver) const {
         std::uint16_t ct = 0, t = 0;
         std::uint32_t rounds = 0;
+        nlohmann::json spans = nlohmann::json::array();
         for (const RoundSpan& r : store_->Rounds()) {
             if (r.winnerTeam == 2) ++t;
             else if (r.winnerTeam == 3) ++ct;
             if (r.winnerTeam != 0) ++rounds;
+            spans.push_back({
+                {"index", r.index},
+                {"startTick", r.startTick},
+                {"endTick", r.endTick},
+                {"liveStartTick", r.liveStartTick},
+            });
         }
         nlohmann::json j = {
             {"ct", ct},
@@ -73,6 +81,7 @@ private:
             {"total", store_->Rounds().size()},
             {"mapName", store_->MapName()},
             {"maxTick", store_->MaxTick()},
+            {"roundSpans", std::move(spans)},
         };
         SendBytes(EncodeMsgPack(j), receiver);
         return true;
