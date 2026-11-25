@@ -216,10 +216,10 @@ export class CameraController {
         this.fly.update(dt);
         break;
       case 'first':
-        this.updateFirstPerson(sample, this.mode.slot);
+        if (sample) this.updateFirstPerson(sample, this.mode.slot);
         break;
       case 'spectate':
-        this.updateSpectate(sample, this.mode.slot);
+        if (sample) this.updateSpectate(sample, this.mode.slot);
         break;
     }
   }

@@ -21,6 +21,7 @@ import {
   CapsuleGeometry, SphereGeometry, Line, LineBasicMaterial, BufferGeometry,
   BufferAttribute, Color,
 } from './vendor/three-bundle.js';
+import { loadCharacters, createCharacterBody, updateCharacterBody } from './character-renderer.js';
 
 const DOUBLE_SIDE = 2; // THREE.DoubleSide（bundle 裁剪版未导出常量，直接用数值）
 
@@ -47,6 +48,12 @@ const GRENADE_NAMES = { 0: 'HE', 1: 'Flash', 2: 'Smoke', 3: 'Molotov', 4: 'Decoy
 export function createEntityLayer({ loadGrenadePaths } = {}) {
   const group = new Group();
   group.name = 'demo-entities';
+
+  // 角色模型异步加载：就绪后把胶囊体切换为真实探员；失败则回退胶囊。
+  let charactersReady = false;
+  loadCharacters()
+    .then(() => { charactersReady = true; })
+    .catch((err) => console.warn('[entity] 角色模型加载失败，回退胶囊体:', err.message));
 
   // ---------------------------------------------------------------- 玩家（P2）
   const bodyGeo = new CapsuleGeometry(HULL_RADIUS, HULL_HEIGHT - HULL_RADIUS * 2);
@@ -77,7 +84,30 @@ export function createEntityLayer({ loadGrenadePaths } = {}) {
     g.add(body, pointer);
     g.visible = false;
     group.add(g);
-    return { group: g, pointer };
+    return { group: g, body, pointer, character: null };
+  }
+
+  /** 角色模型就绪后，把该玩家从胶囊切换为真实探员。 */
+  function ensureCharacter(e, player) {
+    if (e.character) return;
+    try {
+      const body = createCharacterBody(player.team);
+      e.group.add(body.root);
+      e.character = body;
+      e.body.visible = false;      // 隐藏胶囊
+      e.pointer.visible = false;   // 隐藏朝向杆
+      e.group.position.set(0, 0, 0);
+    } catch (err) {
+      console.warn('[entity] 创建角色模型失败，保持胶囊:', err.message);
+    }
+  }
+
+  // 第一人称跟随的玩家 id（pov-controller 每拍同步）：该玩家模型必须隐藏，
+  // 否则相机贴在模型内壁上，整屏被自己的胶囊挡住（原版 csdemo.tv 同款处理）。
+  let selfId = null;
+
+  function setSelfId(id) {
+    selfId = id ?? null;
   }
 
   function updatePlayers(snap) {
@@ -89,9 +119,16 @@ export function createEntityLayer({ loadGrenadePaths } = {}) {
         e = create(p);
         byId.set(p.id, e);
       }
-      e.group.position.set(p.pos[0], p.pos[1], 0);
-      e.pointer.rotation.z = (p.view?.[1] ?? 0) * (Math.PI / 180); // yaw 度 → rad
-      e.group.visible = p.alive;
+      const isSelf = p.id === selfId;
+      if (charactersReady && !e.character) ensureCharacter(e, p);
+      if (e.character) {
+        updateCharacterBody(e.character, p);
+        e.group.visible = !isSelf;   // 死亡也显示尸体（death 动画定格）
+      } else {
+        e.group.position.set(p.pos[0], p.pos[1], 0);
+        e.pointer.rotation.z = (p.view?.[1] ?? 0) * (Math.PI / 180); // yaw 度 → rad
+        e.group.visible = p.alive && !isSelf;
+      }
     }
     // 名册里消失的玩家（未连接/退场）保持隐藏
     for (const [id, e] of byId) {
@@ -138,6 +175,9 @@ export function createEntityLayer({ loadGrenadePaths } = {}) {
       opacity: 0.55,
     });
     const line = new Line(geo, mat);
+    // 轨迹按 tick 截断：只画已飞部分（drawRange 每拍由 updateTrails 更新）
+    line.userData.trajectoryTicks = spec.trajectoryTicks ?? null;
+    geo.setDrawRange(0, 0);
     dyn.add(line);
     return line;
   }
@@ -196,9 +236,6 @@ export function createEntityLayer({ loadGrenadePaths } = {}) {
       })));
       m.userData.kindName = GRENADE_NAMES[sub] ?? '?';
       g.add(m);
-      // 轨迹/烟球/火区（需要静态 spec；pathCache 未就绪时由 ensurePaths 补）
-      const spec = pathCache?.[String(e.id)];
-      if (spec) attachSpec(g, e.id, spec);
     } else if (e.kind === 3) { // C4
       const m = new Mesh(c4Geo, dynMaterial('c4', () => new MeshLambertMaterial({
         color: C4_COLOR, emissive: new Color(0xff2020).multiplyScalar(0.4),
@@ -208,7 +245,16 @@ export function createEntityLayer({ loadGrenadePaths } = {}) {
     }
     g.visible = false;
     dyn.add(g);
-    return { group: g, extras: [] };
+    const entry = { group: g, extras: [] };
+    // 轨迹/烟球/火区（需要静态 spec；pathCache 未就绪时由 ensurePaths 补）。
+    // 必须挂到 entry（attachSpec 读写 entry.extras）；THREE.Group 没有 extras，
+    // 传错对象会在「投掷物首次出现且轨迹已缓存」时抛 undefined.length（实测），
+    // 进而炸断整个 update 链 → HUD/画面停摆。
+    if (e.kind === 2) {
+      const spec = pathCache?.[String(e.id)];
+      if (spec) attachSpec(entry, e.id, spec);
+    }
+    return entry;
   }
 
   /** 把静态 spec 的可视化（轨迹/烟球/火区）挂到实体组，登记到 extras 便于统一移除。 */
@@ -241,6 +287,22 @@ export function createEntityLayer({ loadGrenadePaths } = {}) {
         if (spec) attachSpec(entry, id, spec);
       }
     }).catch(() => { /* 轨迹拉取失败不影响移动点渲染 */ });
+  }
+
+  /** 每拍把投掷物轨迹线截断到「已飞部分」（只画 trajectoryTicks <= tick 的点）。 */
+  function updateTrails(tick) {
+    for (const [, entry] of dynById) {
+      for (const ex of entry.extras) {
+        const ticks = ex.userData?.trajectoryTicks;
+        if (!ticks || !ticks.length) continue;
+        let count = 0;
+        for (let i = 0; i < ticks.length; i++) {
+          if (ticks[i] <= tick) count = i + 1;
+          else break;
+        }
+        ex.geometry.setDrawRange(0, count);
+      }
+    }
   }
 
   function updateDyn(snap) {
@@ -284,6 +346,7 @@ export function createEntityLayer({ loadGrenadePaths } = {}) {
       }
       dynById.delete(id);
     }
+    updateTrails(snap.tick);
   }
 
   /** 用一帧快照更新玩家 + 短命实体。 */
@@ -293,7 +356,16 @@ export function createEntityLayer({ loadGrenadePaths } = {}) {
   }
 
   function dispose() {
-    for (const e of byId.values()) group.remove(e.group);
+    for (const e of byId.values()) {
+      if (e.character) {
+        for (const sm of e.character.skinnedMeshes) {
+          sm.geometry?.dispose();
+          if (Array.isArray(sm.material)) sm.material.forEach((mm) => mm.dispose?.());
+          else sm.material?.dispose?.();
+        }
+      }
+      group.remove(e.group);
+    }
     byId.clear();
     for (const [, entry] of dynById) {
       for (const ex of entry.extras) { ex.geometry?.dispose(); ex.material?.dispose?.(); }
@@ -311,5 +383,5 @@ export function createEntityLayer({ loadGrenadePaths } = {}) {
     group.parent?.remove(group);
   }
 
-  return { group, update, dispose };
+  return { group, update, setSelfId, dispose };
 }

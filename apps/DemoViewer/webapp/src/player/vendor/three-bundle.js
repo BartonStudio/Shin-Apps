@@ -28015,6 +28015,7 @@ export {
   Vr as BufferGeometry,
   on as Texture,
   Vi as Bone,
+  Gi as Skeleton,
   Bi as SkinnedMesh,
   ea as InstancedMesh,
   si as Sprite,
