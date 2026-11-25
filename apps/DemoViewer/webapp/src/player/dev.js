@@ -8,23 +8,12 @@
 // 生产播放流程走 main.js → player/world.js；本文件只做调试包装。
 // =============================================================================
 import { openWorld, worldApi } from './world.js';
-import { decode, encode } from '@msgpack/msgpack';
+import { decode } from '@msgpack/msgpack';
 import { getClient } from '../iobject.js';
 import { openPlaybackFeed } from '../playback-feed.js';
 
 let useCs2Environment = true; // 原版默认：桌面 GPU 走 CS2 模式（环境接管）
 let world = null;
-let playbackNode = null;
-
-/** 拿 IObject Playback 节点（懒获取，桥未连好会抛错） */
-async function playback() {
-  if (!playbackNode) {
-    const client = getClient();
-    if (!client) throw Error('IObject 未连接');
-    playbackNode = await client.root.getChildItem('Playback');
-  }
-  return playbackNode;
-}
 
 export function installPlayerDev() {
   window.__playerDev = {
@@ -68,71 +57,6 @@ export function installPlayerDev() {
       return `useCs2Environment = ${v}（下次 loadMap 生效）`;
     },
 
-    /** 播放控制（P0 验证 / P1 起持续使用）：play/pause/seek/speed/state */
-    async play() {
-      const n = await playback();
-      await n.invoke('Play', new Uint8Array(0));
-      return decode(await n.readData('state'));
-    },
-    async pause() {
-      const n = await playback();
-      await n.invoke('Pause', new Uint8Array(0));
-      return decode(await n.readData('state'));
-    },
-    async seek(tick) {
-      const n = await playback();
-      await n.invoke('Seek', encode(Number(tick) >>> 0));
-      return decode(await n.readData('state'));
-    },
-    async speed(x = 1) {
-      const n = await playback();
-      await n.invoke('SetSpeed', encode(Number(x)));
-      return decode(await n.readData('state'));
-    },
-    async state() {
-      return decode(await (await playback()).readData('state'));
-    },
-    /** 观察 tick 推进：每 200ms 采样一次 state，持续 ms 毫秒（默认 2000） */
-    async watchState(ms = 2000) {
-      const samples = [];
-      const n = await playback();
-      const t0 = performance.now();
-      while (performance.now() - t0 < ms) {
-        const s = decode(await n.readData('state'));
-        samples.push(`${s.currentTick}${s.playing ? '▶' : '⏸'}`);
-        await new Promise((r) => setTimeout(r, 200));
-      }
-      return samples;
-    },
-
-    /**
-     * P1 探针（修正版）：先订阅节拍，后播放——验证桥把 Playback 的
-     * DataChannelChanged("state") 事件转发到前端（event.data 应为 state 快照）。
-     */
-    async probeBeats(ms = 2000) {
-      const n = await playback();
-      window.__beatCount = 0;
-      const beatSamples = [];
-      const cancel = await n.subscribe('DataChannelChanged', (event) => {
-        window.__beatCount++;
-        if (beatSamples.length < 3) {
-          beatSamples.push({
-            channel: event.channel,
-            hasData: !!event.data,
-            state: event.data ? decode(event.data) : null,
-          });
-        }
-      });
-      await this.play();
-      await new Promise((r) => setTimeout(r, ms));
-      await this.pause();
-      cancel.cancel();
-      return JSON.stringify({
-        beats: window.__beatCount,
-        samples: beatSamples,
-      });
-    },
-
     /** 直接拉一次当前快照（不经节拍） */
     async snapshot() {
       const w = await getClient().root.getChildItem('World');
@@ -146,17 +70,16 @@ export function installPlayerDev() {
     async feedTest(ms = 2000) {
       const d = window.__playerDev;
       const snaps = [];
-      const close = await openPlaybackFeed((snap, state) => {
+      const { close, control } = await openPlaybackFeed((snap, state) => {
         snaps.push({ tick: snap.tick, n: snap.players.length, playing: state.playing });
         window.__feedSnaps = snaps.slice(-3);
       });
       try {
-        await d.pause();
-        await d.seek(30000);
-        await d.play();
+        control.seek(30000);
+        control.play();
         await new Promise((r) => setTimeout(r, ms));
       } finally {
-        await d.pause();
+        control.pause();
         close();
       }
       const last = await d.snapshot();

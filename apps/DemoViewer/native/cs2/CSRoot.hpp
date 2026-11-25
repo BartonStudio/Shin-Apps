@@ -10,7 +10,6 @@
 #include "DemoLoaderNode.hpp"
 #include "EntityStore.hpp"
 #include "KillFeed.hpp"
-#include "PlaybackController.hpp"
 #include "Scoreboard.hpp"
 #include "WorldState.hpp"
 
@@ -21,7 +20,7 @@
 //   - 组合 iobject::Logger（Invoke("Log") 汇聚点，与 DemoRoot 相同的鸭子转发）；
 //   - 持有 EntityStore 的唯一所有权（shared_ptr），其余节点只持裸指针；
 //   - 在 BindRuntime 里一次性创建并挂载业务子树：
-//       Playback / World / Scoreboard / KillFeed / POV。
+//       World / Scoreboard / KillFeed / POV。
 //
 // 装配顺序：MakeRoot 返回本节点 → 框架回调 BindRuntime（挂业务子树）→
 //           解析器把数据灌进 store() → world()->InitializePlayers()。
@@ -40,7 +39,6 @@ public:
         delete killfeed_;
         delete scoreboard_;
         delete world_;
-        delete playback_;
     }
 
     static void RegisterTypes(iobject::TypeBuilder<CSRoot>& /*types*/) {}
@@ -53,12 +51,9 @@ public:
         m_logger.BindRuntime(self);
         if (self == nullptr) return;
         // 已装配过就不再重复挂载（子树名字唯一，二次 Connect 会失败）。
-        if (playback_ != nullptr) return;
+        if (world_ != nullptr) return;
 
         // 创建业务子树（名字唯一、root 为新节点，Connect 假定成功）。
-        playback_ = iobject::Runtime::make<PlaybackController>(store_.get());
-        self_->Connect("Playback", playback_);
-
         world_ = iobject::Runtime::make<WorldState>(store_.get());
         self_->Connect("World", world_);
 
@@ -92,7 +87,6 @@ public:
     EntityStore& store() { return *store_; }
 
     // ---- 业务节点访问 ----
-    iobject::IRuntimeObject* playback() const { return playback_; }
     iobject::IRuntimeObject* world() const { return world_; }
     iobject::IRuntimeObject* scoreboard() const { return scoreboard_; }
     iobject::IRuntimeObject* killfeed() const { return killfeed_; }
@@ -103,7 +97,6 @@ private:
     iobject::Logger m_logger;
     std::shared_ptr<EntityStore> store_;
     iobject::IRuntimeObject* self_ = nullptr;
-    iobject::IRuntimeObject* playback_ = nullptr;
     iobject::IRuntimeObject* world_ = nullptr;
     iobject::IRuntimeObject* scoreboard_ = nullptr;
     iobject::IRuntimeObject* killfeed_ = nullptr;

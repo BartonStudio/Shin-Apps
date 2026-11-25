@@ -1,71 +1,189 @@
 // =============================================================================
-// playback-feed.js —— 播放数据流：把 native 游标时刻的世界快照流到前端
+// playback-feed.js —— 播放数据流（前端本地时钟驱动）
 //
-// 数据流（P1）：
-//   native 播放时钟推游标 → Playback Publish DataChannelChanged("state") 节拍
-//   → 桥把事件帧转发给已订阅的前端（event.data = state 通道快照，桥自动读取）
-//   → 前端拉 World "snapshot" 拿当前时刻全量快照 → onUpdate
+// 数据流（本地时钟版）：
+//   游标权威在前端：本地维护 currentTick / playing / speed，每帧 RAF 按
+//   锚点 + performance.now() 推进 tick（时钟对齐，与 native 原 AdvanceAt 同款），
+//   并按当前 tick 向 native 拉全量世界快照：
+//     World Invoke("SnapshotAt", msgpack(tick)) → 该 tick 全量快照 → onUpdate
 //
-// 契约：Publish 只发信号（state 通道快照很小），大快照走拉取——
-// 与 progress 通道的设计一致（docs/cs2-demo-player-architecture.md §4.8）。
+//   native 退化为「tick → 快照」的纯只读数据源，不再推游标节拍。
+//   倍速 / 暂停 / seek 全部收敛为「改本地变量」，零 round-trip。
+//
+// 背压：与旧版 state 节拍同一套「单飞 + 最新值覆盖」——同一时刻最多一个
+//   Invoke 在途，慢帧只保留最新一拍，防止 readData/onUpdate 风暴冻结 RAF。
 //
 // 用法：
-//   const close = await openPlaybackFeed((snap, state) => { render(snap); });
-//   ...
-//   close();
+//   const feed = await openPlaybackFeed((snap, state) => { render(snap); }, { maxTick });
+//   feed.control.play() / pause() / seek(tick) / setSpeed(x) / getState()
+//   feed.close();
 // =============================================================================
 
-import { decode } from '@msgpack/msgpack';
+import { decode, encode } from '@msgpack/msgpack';
 import { getClient } from './iobject.js';
 
+const TICKRATE = 64;   // 与 demo 解析一致（解析器当前固定 64）
+
 /**
- * 打开播放数据流。
+ * 打开播放数据流（前端本地时钟）。
  *
  * @param {(snap: object, state: object) => void} onUpdate
- *   snap = World "snapshot" 通道载荷：
- *     { tick, players:[{id,name,team,teamSlot,pos,view,alive,weapon,kills,...}],
- *       entities:[{id,kind,pos}], recentKills:[{tick,killer,victim,weapon,headshot}] }
- *   state = Playback "state" 通道载荷：{ playing, speed, currentTick }
- * @returns {Promise<() => void>} 取消函数（幂等）
+ *   snap = World SnapshotAt(tick) 载荷（同旧 snapshot 通道）：
+ *     { tick, maxTick, round, score, players:[…], entities:[…], recentKills:[…] }
+ *   state = 本地构造的播放状态：{ playing, speed, currentTick }
+ * @param {{ maxTick?: number }} [options] maxTick 由 loadDemoSession 的 meta 提供，
+ *   供进度条 / seek 提前 clamp；缺失时用第一帧 snapshot.maxTick 兜底。
+ * @returns {Promise<{ close(): void, control: object }>}
  */
-export async function openPlaybackFeed(onUpdate) {
+export async function openPlaybackFeed(onUpdate, options = {}) {
   const client = getClient();
   if (!client) throw Error('IObject 未连接');
   const world = await client.root.getChildItem('World');
-  const playback = await client.root.getChildItem('Playback');
 
-  let lastTick = -1;
-  let lastPlaying = null;
+  // ---- 本地播放时钟（游标权威在前端）----
+  let currentTick = 0;
+  let maxTick = options.maxTick || 0;
+  let playing = false;
+  let speed = 1;
+  let anchorTick = 0;
+  let anchorTime = performance.now();
 
-  /** 拉一帧快照并回调；tick 与播放状态都没变时跳过（seek/播放都体现为 tick 变化） */
-  async function pull(state) {
+  // 拉取背压：单飞 + 最新值覆盖
+  let pulling = false;
+  let pendingTick = null;
+  let lastTick = -1;   // 最近一次已请求的 tick（去重，避免重复拉同帧）
+
+  const clamp = (t) => Math.max(0, Math.min(maxTick || t, t));
+
+  function reanchor() {
+    anchorTick = currentTick;
+    anchorTime = performance.now();
+  }
+
+  // [diag] 卡滞检测状态：stallSince = 本轮停滞起始帧；lastGapWarn 节流 gap 日志
+  let stallSince = 0;
+  let lastGapWarn = 0;
+  let lastFrameNow = 0;
+
+  /** 按真实时钟把游标拨到「此刻应在的位置」（锚点 + performance.now，时钟对齐）。 */
+  function advanceAt(now) {
+    if (!playing) return;
+    // [diag] 真实帧间隔（修正：之前误用锚点年龄，播放久了恒 >200ms 全是误报）
+    const frameGap = lastFrameNow ? now - lastFrameNow : 0;
+    lastFrameNow = now;
+    if (frameGap > 200 && now - lastGapWarn > 1000) {
+      lastGapWarn = now;
+      console.warn('[feed][diag] RAF 帧间隔过大', Math.round(frameGap) + 'ms');
+    }
+    const dtSec = (now - anchorTime) / 1000;
+    const target = anchorTick + dtSec * TICKRATE * speed;
+    if (target <= currentTick) {
+      // [diag] 正常情况这里只短暂成立（还没走到下一个 tick）。持续 >500ms =
+      // 锚点轨迹追不上 currentTick（数学上不应发生）→ 打印完整状态 + 自愈。
+      if (!stallSince) {
+        stallSince = now;
+      } else if (now - stallSince > 500) {
+        stallSince = 0;
+        console.error('[feed][diag] 锚点停滞（target 追不上 currentTick），状态:', {
+          currentTick: Math.round(currentTick * 10) / 10,
+          anchorTick,
+          anchorTarget: Math.round(target * 10) / 10,
+          lagTicks: Math.round((currentTick - target) * 10) / 10,
+          anchorAgeMs: Math.round(dtSec * 1000),
+          speed, maxTick, pulling, lastTick,
+        });
+        reanchor();   // 自愈：锚点重置到当前 currentTick，轨迹恢复推进
+      }
+      return;
+    }
+    stallSince = 0;
+    if (maxTick > 0 && target >= maxTick) {
+      currentTick = maxTick;
+      playing = false;                       // 播完自动停
+      return;
+    }
+    currentTick = target;
+  }
+
+  /** 拉一帧快照并回调；带并发去重（单飞 + 只保留最新一拍）。 */
+  async function pull(tick) {
+    pendingTick = tick;
+    if (pulling) return;                     // 已有在途拉取：本次合并，等它结束续拉
+    pulling = true;
     try {
-      const snap = decode(await world.readData('snapshot'));
-      if (snap.tick === lastTick && state.playing === lastPlaying) return;
-      lastTick = snap.tick;
-      lastPlaying = state.playing;
-      onUpdate(snap, state);
-    } catch {
-      // 通道瞬态错误（重载/断开中）：丢弃本帧，等下一拍
+      while (pendingTick != null) {
+        const t = pendingTick;
+        pendingTick = null;
+        // [diag] 请求 + 解码 + onUpdate 三段分点计时，定位到底哪段慢/超时。
+        const t0 = performance.now();
+        const bytes = await world.invoke('SnapshotAt', encode(t >>> 0));
+        const t1 = performance.now();
+        if (t1 - t0 > 100) console.warn('[feed][diag] SnapshotAt 请求慢', { tick: t, ms: Math.round(t1 - t0) });
+        // [diag] 空载荷显式检测：decode 空输入会抛难懂的 length 错误，先拦下
+        if (!bytes || !bytes.length) {
+          console.error('[feed][diag] SnapshotAt 返回空载荷', { tick: t, bytesLen: bytes?.length });
+          continue;                          // 续拉 pendingTick（frame 下一帧也会重试）
+        }
+        const snap = decode(bytes);
+        const t2 = performance.now();
+        if (t2 - t1 > 100) console.warn('[feed][diag] decode 慢', { tick: t, ms: Math.round(t2 - t1) });
+        if (!maxTick && snap.maxTick) maxTick = snap.maxTick;
+        onUpdate(snap, { playing, speed, currentTick: t });
+        const t3 = performance.now();
+        if (t3 - t2 > 100) console.warn('[feed][diag] onUpdate(渲染) 慢', { tick: t, ms: Math.round(t3 - t2) });
+      }
+    } catch (err) {
+      // [diag] 打完整 stack（直接定位抛错行），并强制下一帧重试防止画面冻结。
+      console.error('[feed][diag] pull 出错 @tick=' + lastTick + ':', err?.message ?? err, '\n', err?.stack ?? err);
+      lastTick = -1;
+    } finally {
+      pulling = false;
     }
   }
 
-  // 挂载即出第一帧（订阅前的当前状态）
-  try {
-    const state = decode(await playback.readData('state'));
-    await pull(state);
-  } catch { /* 桥未就绪时静默，等节拍驱动 */ }
+  // ---- 控制接口（HUD 调用，改本地状态，零 round-trip）----
+  function play() {
+    reanchor();
+    playing = true;
+    lastTick = -1;                          // 强制拉首帧
+    pull(Math.floor(currentTick));
+  }
+  function pause() {
+    playing = false;
+  }
+  function seek(tick) {
+    currentTick = clamp(tick);
+    reanchor();
+    lastTick = -1;                          // 强制拉 seek 后的帧（暂停态也能刷新）
+    pull(Math.floor(currentTick));
+  }
+  function setSpeed(x) {
+    speed = x;
+    reanchor();                             // 改速即改轨迹斜率，重锚防补涨/回退
+  }
+  function getState() {
+    return { playing, speed, currentTick, maxTick };
+  }
 
-  // 节拍订阅：event.data 是桥自动附带的 Playback "state" 通道快照
-  const subscription = await playback.subscribe('DataChannelChanged', (event) => {
-    let state;
-    try {
-      state = event.data ? decode(event.data) : null;
-    } catch {
-      return;
+  // ---- RAF 驱动：推进 tick + 拉当前帧快照 ----
+  let running = true;
+
+  function frame(now) {
+    if (!running) return;
+    if (playing) {
+      advanceAt(now);
+      const t = Math.floor(currentTick);
+      if (t !== lastTick) {
+        lastTick = t;
+        pull(t);
+      }
     }
-    if (state) pull(state);
-  });
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
 
-  return () => subscription.cancel();
+  return {
+    close: () => { running = false; },
+    control: { play, pause, seek, setSpeed, getState },
+  };
 }
