@@ -52,3 +52,11 @@ apps/DemoViewer/native/cs2ffi/target/
 apps/DemoViewer/web/cdn/
 contract_segment.bin
 apps/DemoViewer/native/contract_segment.bin
+
+# Python 编译缓存（调试工具运行产物）
+__pycache__/
+*.pyc
+
+# 一次性诊断/探针脚本（过程文件，用完即弃，不入库）
+_probe_*.py
+tools/_cdp_load_once.mjs

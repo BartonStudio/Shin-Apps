@@ -18,6 +18,7 @@
 #include <WebviewShell.hpp>
 
 #include <iobject/Runtime.hpp>
+#include <iobject/WebSocketServer.hpp>
 
 #include <chrono>
 #include <fstream>
@@ -156,14 +157,24 @@ void DemoApp::Start() {
     webviewBridge_ = std::make_unique<shin::host::WebviewBridge>();
     LOG_INFO("DemoViewer", "WebView 桥接已建立（内进程共享内存通道，无端口，domain="
         + shin::host::Domain().Name() + ")");
+
+    // 对外 WebSocket 服务：让 Python 等外部客户端经网络直连 IObject 对象树
+    // （WebView 桥是进程内共享内存，外部进程够不着，需另开一条 TCP 通道）。
+    // 构造即监听；BindDomain 把 "demoviewer" 域挂到路由表，客户端 Connect{domain} 时按它路由。
+    wsServer_ = std::make_unique<iobject::WebSocketServer>(
+        iobject::WebSocketServer::Config{ .port = 9002 });
+    wsServer_->BindDomain(shin::host::Domain());
+    LOG_INFO("DemoViewer", "WebSocket 服务已启动: port=" + std::to_string(wsServer_->Port())
+        + " running=" + (wsServer_->IsRunning() ? "true" : "false"));
 }
 
 void DemoApp::Stop() {
     if (stopped_) return;
     stopped_ = true;
 
-    // 顺序不能变：先关桥接（关闭会话），再销毁业务节点 ——
+    // 顺序不能变：先关桥接/WS（关闭会话），再销毁业务节点 ——
     // 满足「会话先于业务对象销毁」的约束（RuntimeDomain 析构要求）。
+    wsServer_.reset();     // 先停 WS 服务（关闭外部会话）
     webviewBridge_.reset();
     delete webview_;   // IRuntimeObject 析构会自动解除拓扑
     webview_ = nullptr;

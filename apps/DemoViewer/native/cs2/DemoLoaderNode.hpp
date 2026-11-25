@@ -9,6 +9,7 @@
 
 #include <iobject/IRuntimeObject.hpp>
 #include <iobject/Runtime.hpp>
+#include <iobject/Executor.hpp>
 
 #include "DemoLoader.hpp"
 #include "Encode.hpp"
@@ -22,8 +23,8 @@
 //
 // 前端协议：
 //   Invoke("Load", "path.dem")        开始装载（装载中重复调用返回 false）
-//   ReadData("progress") → {stage, percent, done, error, mapName, maxTick, fileSize}
-//   ReadData("meta")     → {mapName, maxTick, durationSec, fileSize}
+//   ReadData("progress") → {stage, done, lastError, mapName, maxTick, fileSizeBytes}
+//   ReadData("meta")     → {mapName, maxTick, durationSec, fileSizeBytes}
 //   完成后前端 Invoke World "InitializePlayers" 装配玩家节点（§装配顺序）。
 // =============================================================================
 
@@ -74,23 +75,24 @@ private:
             std::lock_guard<std::mutex> m(metaMutex_);
             mapName_.clear();
             maxTick_ = 0;
-            fileSize_ = 0;
-            error_.clear();
+            fileSizeBytes_ = 0;
+            lastError_.clear();
         }
         // 清空上一场的全部装载产物（无此调用则回合/击杀累加，比分翻倍）
         store_->Clear();
         stage_.store(static_cast<std::uint8_t>(LoadStage::Parsing), std::memory_order_release);
-        percent_.store(0, std::memory_order_release);
         loading_.store(true, std::memory_order_release);
 
         if (worker_.joinable()) worker_.join();
         worker_ = std::jthread([this, path]() {
             DemoMeta meta;
             std::string err;
-            auto onProgress = [this](LoadStage stage, int percent) {
+            auto onProgress = [this](LoadStage stage, const char* step) {
                 stage_.store(static_cast<std::uint8_t>(stage), std::memory_order_release);
-                percent_.store(percent, std::memory_order_release);
-                PublishProgress();
+                step_.store(step ? step : "", std::memory_order_release);
+                // 解析线程不能直接 Publish（IObject 线程亲和：只能在循环线程操作），
+                // 经 iobject::Post 把推送封回循环线程执行。
+                iobject::Post([this]() { PublishProgress(); });
             };
             const bool ok = DemoLoader::Load(path, *store_, meta, onProgress, err);
             {
@@ -98,47 +100,61 @@ private:
                 if (ok) {
                     mapName_ = meta.mapName;
                     maxTick_ = meta.maxTick;
-                    fileSize_ = meta.fileSize;
+                    fileSizeBytes_ = meta.fileSizeBytes;
                 } else {
-                    error_ = err;
+                    lastError_ = err;
                 }
             }
             stage_.store(static_cast<std::uint8_t>(
                              ok ? LoadStage::Done : LoadStage::Error),
                          std::memory_order_release);
-            percent_.store(ok ? 100 : 0, std::memory_order_release);
             loading_.store(false, std::memory_order_release);
-            PublishProgress();  // done/error 都发一次，前端据此装配/提示
+            // done/error 都发一次，前端据此装配/提示（同样封回循环线程）。
+            iobject::Post([this]() { PublishProgress(); });
         });
         return true;
     }
 
-    // 注意：不要从解析线程 Publish —— Publish 是同步派发且内部要拿运行时锁，
-    // 在 worker 线程调用会与 Invoke 调用栈互锁（实测卡死在第一次 onProgress）。
-    // 进度契约改为「前端轮询 ReadData("progress")」，这里不再发事件。
-    void PublishProgress() {}
+    // 在【循环线程】发布进度事件（由 iobject::Post 封回，绝不在解析线程直接调）。
+    // 用 EventPayloadData 自带载荷，前端订阅 "progress" 事件即可拿到字节，无需再 ReadData。
+    void PublishProgress() {
+        if (!self_) return;
+        const auto stage = static_cast<LoadStage>(stage_.load(std::memory_order_acquire));
+        const char* step = step_.load(std::memory_order_acquire);
+        nlohmann::json j = {
+            {"stage", StageName(stage)},
+            {"step", step ? step : ""},
+            {"done", stage == LoadStage::Done},
+            {"failed", stage == LoadStage::Error},
+        };
+        self_->Publish(
+            "progress",
+            iobject::Runtime::make<iobject::EventPayloadData>(EncodeMsgPack(j)),
+            true);
+    }
 
     bool ReadProgress(iobject::DataReceiver receiver) const {
         const auto stage = static_cast<LoadStage>(stage_.load(std::memory_order_acquire));
-        std::string mapName, error;
+        const char* step = step_.load(std::memory_order_acquire);
+        std::string mapName, lastError;
         Tick maxTick = 0;
-        std::uint64_t fileSize = 0;
+        std::uint64_t fileSizeBytes = 0;
         {
             std::lock_guard<std::mutex> m(metaMutex_);
             mapName = mapName_;
             maxTick = maxTick_;
-            fileSize = fileSize_;
-            error = error_;
+            fileSizeBytes = fileSizeBytes_;
+            lastError = lastError_;
         }
         nlohmann::json j = {
             {"stage", StageName(stage)},
-            {"percent", percent_.load(std::memory_order_acquire)},
+            {"step", step ? step : ""},
             {"done", stage == LoadStage::Done},
             {"failed", stage == LoadStage::Error},
-            {"error", error},
+            {"lastError", lastError},
             {"mapName", mapName},
             {"maxTick", maxTick},
-            {"fileSize", fileSize},
+            {"fileSizeBytes", fileSizeBytes},
         };
         SendBytes(EncodeMsgPack(j), receiver);
         return true;
@@ -150,7 +166,7 @@ private:
             {"mapName", mapName_},
             {"maxTick", maxTick_},
             {"durationSec", static_cast<float>(maxTick_) / 64.0f},
-            {"fileSize", fileSize_},
+            {"fileSizeBytes", fileSizeBytes_},
         };
         SendBytes(EncodeMsgPack(j), receiver);
         return true;
@@ -176,14 +192,15 @@ private:
 
     // 进度状态（worker 写 / 主线程读，atomic 即可）
     std::atomic<std::uint8_t> stage_{static_cast<std::uint8_t>(LoadStage::Idle)};
-    std::atomic<int> percent_{0};
+    // 细步骤标签（LoadStep::* 字符串字面量，静态生命周期，atomic 指针安全）
+    std::atomic<const char*> step_{nullptr};
 
     // 结果元信息（worker 写 / 主线程读；const ReadData 里要 lock → mutable）
     mutable std::mutex metaMutex_;
     std::string mapName_;
     Tick maxTick_ = 0;
-    std::uint64_t fileSize_ = 0;
-    std::string error_;
+    std::uint64_t fileSizeBytes_ = 0;
+    std::string lastError_;
 };
 
 } // namespace demoviewer

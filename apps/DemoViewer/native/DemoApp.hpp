@@ -3,7 +3,7 @@
 #include <memory>
 #include <string>
 
-namespace iobject { class IRuntimeObject; }
+namespace iobject { class IRuntimeObject; class WebSocketServer; }
 namespace shin::host { class WebviewBridge; }
 
 namespace demoviewer {
@@ -25,13 +25,14 @@ public:
     int Run(const std::string& demoPath = {});
 
 private:
-    void Start();                                  // 建 WebviewBridge（内进程桥接，无端口）
+    void Start();                                  // 建 WebviewBridge + WebSocket 服务
     void StartContractFeed(const std::string& demoPath);  // 后台装载 demo → 推契约数据块
     void Stop();                                   // 先关桥接会话，再销毁业务节点（幂等）
     static iobject::IRuntimeObject* MakeRoot();
 
     iobject::IRuntimeObject* webview_ = nullptr;   // WebviewHost 节点（Connect 到根，观察指针）
     std::unique_ptr<shin::host::WebviewBridge> webviewBridge_;
+    std::unique_ptr<iobject::WebSocketServer> wsServer_;  // 对外 WS 服务（Python 等外部客户端直连）
     bool stopped_ = false;
 };
 

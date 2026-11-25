@@ -3,8 +3,10 @@
 //
 // 对照 native 协议（apps/DemoViewer/native/cs2/DemoLoaderNode.hpp）：
 //   Root/Loader   Invoke("Load", path)               开始后台解析（msgpack string）
-//                 ReadData("progress") → {stage, percent, done, failed, error, mapName, maxTick, fileSize}
-//                 ReadData("meta")     → {mapName, maxTick, durationSec, fileSize}
+//                 订阅事件 "progress"                native 主动推送进度（服务端推送，非轮询）
+//                   └ 载荷 {stage, step, done, failed}（EventPayloadData 自带字节）
+//                 ReadData("progress") → {stage, step, done, failed, lastError, mapName, maxTick, fileSizeBytes}
+//                 ReadData("meta")     → {mapName, maxTick, durationSec, fileSizeBytes}
 //   Root/Scoreboard ReadData("rows")    → {ct:[{name,kills,deaths,assists,adr,money,alive}], t:[…]}
 //                   ReadData("summary") → {ct, t, rounds, total, mapName, maxTick}
 //   Root/World    Invoke("InitializePlayers")        解析完成后装配玩家节点
@@ -14,7 +16,6 @@
 import { decode, encode } from '@msgpack/msgpack';
 import { getClient, initIObjectBridge } from './iobject.js';
 
-const POLL_MS = 200;
 const LOAD_TIMEOUT_MS = 120_000;
 
 async function node(name) {
@@ -34,38 +35,55 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /**
  * 装载一个 demo 并返回真实元信息 + 战绩数据。
  * @param {string} path demo 绝对路径（native 侧读取）
- * @param {(p: {stage:string, percent:number, mapName:string}) => void} [onProgress]
+ * @param {(p: {stage:string, mapName:string}) => void} [onProgress]
  * @returns {Promise<{meta: object, rows: object, summary: object}>}
  */
 export async function loadDemoSession(path, onProgress) {
   const loader = await node('Loader');
-  await loader.invoke('Load', encode(path));
 
-  const deadline = Date.now() + LOAD_TIMEOUT_MS;
-  let progress = null;
-  for (;;) {
-    progress = await readJson(loader, 'progress');
-    onProgress?.(progress);
-    if (progress.done) break;
-    if (progress.failed) throw Error(progress.error || 'demo 解析失败');
-    if (Date.now() > deadline) throw Error('demo 解析超时');
-    await sleep(POLL_MS);
+  // 订阅 native 主动推送的 "progress" 事件（EventPayloadData 自带精简载荷
+  // {stage, step, done, failed}）。不再轮询 ReadData("progress")。
+  let resolveDone;
+  let rejectDone;
+  const done = new Promise((resolve, reject) => {
+    resolveDone = resolve;
+    rejectDone = reject;
+  });
+
+  let subscription = null;
+
+  const timeout = setTimeout(() => {
+    rejectDone(Error('demo 解析超时'));
+  }, LOAD_TIMEOUT_MS);
+
+  try {
+    subscription = await loader.subscribe('progress', (event) => {
+      if (!event.data) return;
+      const progress = decode(event.data);
+      onProgress?.(progress);
+      if (progress.done) {
+        resolveDone(progress);
+      } else if (progress.failed) {
+        // 精简载荷不带 lastError，异步读一次完整 progress 拿错误详情后 reject。
+        readJson(loader, 'progress')
+          .then((full) => rejectDone(Error(full.lastError || 'demo 解析失败')))
+          .catch(() => rejectDone(Error('demo 解析失败')));
+      }
+    });
+
+    await loader.invoke('Load', encode(path));
+    await done;
+  } finally {
+    clearTimeout(timeout);
+    subscription?.cancel?.();
   }
 
   // done 与 meta 之间有极小窗口（worker 写 meta / 置 done 的可见性），
-  // 读不到 mapName 就短等重试；仍为空则用 progress / summary 兜底。
+  // 读不到 mapName 就短等重试；仍为空则用 summary 兜底。
   let meta = await readJson(loader, 'meta');
   for (let i = 0; i < 10 && !meta.mapName; i++) {
     await sleep(150);
     meta = await readJson(loader, 'meta');
-  }
-  if (!meta.mapName && progress?.mapName) {
-    meta = {
-      mapName: progress.mapName,
-      maxTick: progress.maxTick,
-      fileSize: progress.fileSize,
-      durationSec: progress.maxTick / 64,
-    };
   }
 
   // 解析完成 → 按装配顺序初始化玩家节点（POV 等消费方需要）
@@ -81,7 +99,7 @@ export async function loadDemoSession(path, onProgress) {
   const [rows, summary] = await Promise.all([readJson(scoreboard, 'final'), readJson(scoreboard, 'summary')]);
 
   if (!meta.mapName && summary?.mapName) {
-    meta = { mapName: summary.mapName, maxTick: summary.maxTick, fileSize: meta.fileSize, durationSec: summary.maxTick / 64 };
+    meta = { mapName: summary.mapName, maxTick: summary.maxTick, fileSizeBytes: meta.fileSizeBytes, durationSec: summary.maxTick / 64 };
   }
   return { meta, rows, summary };
 }
