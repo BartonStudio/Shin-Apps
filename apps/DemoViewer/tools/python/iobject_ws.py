@@ -15,6 +15,9 @@ import msgpack
 
 DOMAIN = "demoviewer"
 WS_URL = "ws://127.0.0.1:9002"
+# websockets 默认 max_size=1MB，World.grenadePaths 是整场投掷物轨迹（实测 ~3.5MB），
+# 会触发 1009 message-too-big 被客户端断连。提到 16MB 留足余量。
+WS_MAX_SIZE = 16 * 1024 * 1024
 
 
 class IObjectClient:
@@ -32,7 +35,7 @@ class IObjectClient:
 
     async def connect(self):
         import websockets
-        self._ws = await websockets.connect(self.url)
+        self._ws = await websockets.connect(self.url, max_size=WS_MAX_SIZE)
         # 后台读取循环：分发响应帧到 pending future / 事件帧到 on_event
         asyncio.ensure_future(self._read_loop())
         # 握手 Connect
@@ -164,3 +167,34 @@ async def snapshot_at(client, world_addr, tick):
     dt_ms = (asyncio.get_event_loop().time() - t0) * 1000
     snap = msgpack.unpackb(result, raw=False)
     return snap, len(result), dt_ms
+
+
+async def describe(client, addr):
+    """读对象的自描述通道，返回 {"channels": [...], "methods": [...]}。
+
+    对象通过 __channel__ / __method__ 声明想公开的通道/方法（name + desc，人读），
+    未声明的对象返回空列表。见 platform/host/Introspection.hpp。
+    """
+    out = {}
+    for key, channel in (("channels", "__channel__"), ("methods", "__method__")):
+        try:
+            raw = await client.read_data(addr, channel)
+            arr = msgpack.unpackb(raw, raw=False) if raw else []
+            out[key] = arr if isinstance(arr, list) else []
+        except Exception:
+            out[key] = []
+    return out
+
+
+async def snapshots(client, world_addr, start_tick, count):
+    """批量拉连续帧快照，返回 ([快照 dict], 字节数, 耗时 ms)。
+
+    count 上限 256（native 的 WorldState::kMaxBatchSnapshots），
+    每项结构与 snapshot_at 相同。前端播放缓冲走的就是这个接口。
+    """
+    args = msgpack.packb({"startTick": start_tick, "count": count})
+    t0 = asyncio.get_event_loop().time()
+    result = await client.invoke(world_addr, "Snapshots", args)
+    dt_ms = (asyncio.get_event_loop().time() - t0) * 1000
+    snaps = msgpack.unpackb(result, raw=False)
+    return snaps, len(result), dt_ms

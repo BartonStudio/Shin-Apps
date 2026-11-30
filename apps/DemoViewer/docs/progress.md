@@ -1,17 +1,17 @@
 # DemoViewer 进度记录
 
-> 最后更新：2026-11-18（播放卡住排查 + 修复）。记录观看页（Watch View）播放链路的实施进度：已完成 / 进行中 / 待办。
-> 架构与数据契约的权威说明见 `web/docs/01-architecture.md` 与 `web/docs/07-data-contract.md`（参考实现文档）。
+> 最后更新：2026-11-30（IObject 数据面收敛 + 对象自描述）。记录观看页（Watch View）播放链路的实施进度：已完成 / 进行中 / 待办。
+> 架构与数据契约的权威说明见 `docs/cs2-demo-player-architecture.md`。
 
 ## 一句话现状
 
-**播放闭环 + 场景物件已通**：native 播放时钟驱动游标 → World `snapshot` 通道输出每拍全量世界快照 → 前端节拍订阅驱动实体渲染（玩家 + 掉落武器 + 投掷物轨迹 + C4）+ 全部 HUD（比分/回合/计时/击杀流/名册/控制条）。地图上能看到 10 个玩家跑动、雷飞来飞去（带轨迹线）、C4 在谁手上。
+**播放闭环 + 场景物件已通**：前端本地时钟驱动 tick → `World.SnapshotAt(tick)` / `Snapshots` 拉全量世界快照（连续帧批量预取）→ 前端按 id 渲染玩家/短命实体与全部 HUD（比分/回合/计时/击杀流/名册/控制条）。地图上能看到 10 个玩家跑动、雷飞来飞去（带轨迹线）、C4 在谁手上。
 
 ---
 
 ## 已完成
 
-### P0 — 播放时钟（native，`PlaybackController.hpp`）
+### P0 — 播放时钟（历史：native `PlaybackController`，现已迁至前端本地时钟）
 
 - **心跳闹钟**：独立线程 16ms 一拍，`iobject::Post` 封回循环线程，不碰业务状态。
 - **时钟对齐**（`AdvanceAt`）：`游标 = 锚点 + 流逝时间 × tickrate × 倍速`，定时器抖动不影响速度精度。
@@ -20,7 +20,7 @@
 - 实测：1 倍速 1.5s≈94 tick ✓；2 倍速精确 128 tick/s ✓；播完自动停（115363≈30:02.5）✓；暂停冻结 ✓。
 - Playback 命令面：`Play / Pause / Seek(tick) / SetSpeed(x)`；`state` 通道 `{playing, speed, currentTick}`。
 
-### P1 — 快照通道 + 节拍订阅
+### P1 — 快照通道 + 节拍订阅（历史：现为 `SnapshotAt` / `Snapshots` + 前端本地时钟）
 
 - **native（`WorldState.hpp`）**：新增 `snapshot` 数据通道。`SnapshotAt(CurrentTick())` 聚合编码 msgpack：
   - `tick` / `maxTick`（进度比例基准）
@@ -122,7 +122,6 @@
 | 快照全量编码开销 | 每拍（~33Hz 实测）对 10 玩家 + 全部存活实体做 JSON→msgpack 全量编码，无增量；且在循环线程（= WebView2 UI 线程）同步执行 | 大规模数据（职业比赛 10 人无碍）或实体很多时带宽/CPU 上升 | 现状可接受；后续可做序列号 + 脏字段增量，或节流到 30Hz 上限 |
 | 角色骨骼动画每拍同步开销 | `entity-renderer.js` 每拍对 10 玩家 `animator.pose` + `updateMatrixWorld(true)` 在 JS 主线程同步执行（角色模型加载后开销陡增） | 慢帧引发 readData/onUpdate 积压风暴（已用 pull 串行化缓解症状，见上） | 后续可降频更新或移入 worker |
 | grenadePaths 全量拉取 | 306 条轨迹整场全量（约几 MB），每次投掷物集合变化都重拉 | 进度条随意 seek 时可能频繁重拉 | 已按集合指纹去重；后续可按"新增实体增量拉"或前端常驻缓存 |
-| native KillFeed 节点闲置 | `KillFeed "entries"` 通道（名字形式）前端未消费——前端直接用 snapshot.recentKills(id)+名册映射 | 无功能影响；两处击杀逻辑并存 | 保留（native 视图层给未来其他消费者用）；如确认无人用可考虑收敛 |
 | 换边（上半/下半场）未实测 | 名册结构指纹重建逻辑已实现，但测试 demo 未跑到换边 | 换边瞬间名册分组可能异常 | 找含换边的 demo 回归 |
 | POV 需要的逐帧数据核验 | view 角度直驱相机时 punch/recoil 平滑、deathcam 处理未做 | POV 切换体验 | P4b 实现时处理 |
 | `web/` 旧参考仓库与 webapp 并存 | `web/` 是原版逆向参考实现（bundle 分析/文档/工具），运行的是 `webapp/` | 新人易混淆 | 在 `web/README.md` 顶部加"仅供参考"声明 |
@@ -134,8 +133,8 @@
 
 - **Team 编码两套**：`PlayerIdentity.team`（快照/前端用）= `Team{None=0, CT=1, T=2}`；`PlayerSnapshot.team`（解析器帧数据）= 2=T 3=CT。**前端只见前者**。
 - **坐标系**：Source 世界坐标直通 three.js 场景（z-up），无 swizzle。
-- **游标权威**：唯一真相源在 native `PlaybackController`；前端只消费（节拍→拉快照），不推进时间。
-- **通道契约**：Publish 只发变脏信号，载荷走拉取（`state` 拍附带的 state 快照是桥自动附带的例外；`grenadePaths` 是静态数据通道，前端按需拉）。
+- **游标权威**：唯一真相源在前端本地时钟（`playback-feed.js`）；native 只按 tick 提供快照，不推进时间。
+- **通道契约**：世界快照按 tick 走 `Invoke("SnapshotAt")` / `Snapshots({startTick,count})`；`Loader.progress` 事件推状态与 `readTicks`/`maxTick`，`grenadePaths` 是静态数据通道、前端按需拉。
 - **字体约定**：应用内出现的任何汉字统一黑体（SimHei，macOS 兜底 Heiti SC）——`--mono` 与 `--sans` 两条字体栈均已在西文字体后插入 SimHei（逐字符回退，拉丁字形不受影响）。新增 UI 不要单独指定含中文的字体栈。
 - **three bundle 裁剪版**：`player/vendor/three-bundle.js` 没有全部导出（无 DoubleSide/Shape/ShapeGeometry 等）——新增渲染特性前先确认导出存在，缺失就手写几何/用数值常量。
 - **测试入口**：应用启动后 CDP eval：`__demoDev.load(demo路径)` → `__demoDev.enterWatch()` → `__playerDev.play()/seek(t)/state()/snapshot()`；截图 `node tools/cdp-shot.mjs tmp/x.png`。飞相机取景必须同时设 `camera.controls.target`（否则被 controls 拉回）。

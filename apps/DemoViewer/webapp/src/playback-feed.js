@@ -6,12 +6,15 @@
 //   锚点 + performance.now() 推进 tick（时钟对齐，与 native 原 AdvanceAt 同款），
 //   并按当前 tick 向 native 拉全量世界快照：
 //     World Invoke("SnapshotAt", msgpack(tick)) → 该 tick 全量快照 → onUpdate
+//   为减少 IO，另走批量预取：
+//     World Invoke("Snapshots", msgpack({startTick, count})) → 连续帧数组 → 本地缓存；
+//   播放时优先查缓存，未命中才拉单帧。seek 清空缓存。
 //
 //   native 退化为「tick → 快照」的纯只读数据源，不再推游标节拍。
-//   倍速 / 暂停 / seek 全部收敛为「改本地变量」，零 round-trip。
+//   倍速 / 暂停 / seek 全部收敛为「改本地变量」，零 round-trip（除拉帧）。
 //
-// 背压：与旧版 state 节拍同一套「单飞 + 最新值覆盖」——同一时刻最多一个
-//   Invoke 在途，慢帧只保留最新一拍，防止 readData/onUpdate 风暴冻结 RAF。
+// 背压：单帧拉取与旧版 state 节拍同一套「单飞 + 最新值覆盖」；批量预取
+//   独立串行（prefetching 标志），两者最多各一个在途，避免重复请求风暴。
 //
 // 用法：
 //   const feed = await openPlaybackFeed((snap, state) => { render(snap); }, { maxTick });
@@ -24,11 +27,16 @@ import { getClient } from './iobject.js';
 
 const TICKRATE = 64;   // 与 demo 解析一致（解析器当前固定 64）
 
+// 批量预取：一次拉 1 秒（64 帧）。缓存消耗到阈值时补下一批，
+// 缓存未命中（seek / 首帧 / 预取失败）才走单帧 SnapshotAt。
+const PREFETCH_COUNT = 64;
+const PREFETCH_THRESHOLD = 16;
+
 /**
  * 打开播放数据流（前端本地时钟）。
  *
  * @param {(snap: object, state: object) => void} onUpdate
- *   snap = World SnapshotAt(tick) 载荷（同旧 snapshot 通道）：
+ *   snap = World SnapshotAt(tick) 载荷：
  *     { tick, maxTick, round, score, players:[…], entities:[…], recentKills:[…] }
  *   state = 本地构造的播放状态：{ playing, speed, currentTick }
  * @param {{ maxTick?: number }} [options] maxTick 由 loadDemoSession 的 meta 提供，
@@ -52,6 +60,10 @@ export async function openPlaybackFeed(onUpdate, options = {}) {
   let pulling = false;
   let pendingTick = null;
   let lastTick = -1;   // 最近一次已请求的 tick（去重，避免重复拉同帧）
+
+  // 批量预取：本地快照缓存（tick → snap），只保留连续区间内未消费的帧。
+  const snapCache = new Map();
+  let prefetching = false;
 
   const clamp = (t) => Math.max(0, Math.min(maxTick || t, t));
 
@@ -105,8 +117,52 @@ export async function openPlaybackFeed(onUpdate, options = {}) {
     currentTick = target;
   }
 
-  /** 拉一帧快照并回调；带并发去重（单飞 + 只保留最新一拍）。 */
+  /** 交付一帧给渲染层，并在缓存见底时异步补一批。 */
+  function deliver(snap, t) {
+    if (!maxTick && snap.maxTick) maxTick = snap.maxTick;
+    onUpdate(snap, { playing, speed, currentTick: t });
+    if (snapCache.size <= PREFETCH_THRESHOLD && !prefetching) {
+      prefetch(Math.floor(t) + 1);           // 不 await：预取在后台，不阻塞本帧渲染
+    }
+  }
+
+  /** 批量预取连续帧进缓存（独立串行，失败静默回退单帧）。 */
+  async function prefetch(startTick) {
+    if (prefetching) return;
+    // clamp 到 maxTick，避免预取尾段超出录像范围（超范围帧数据是空的，纯浪费）。
+    const count = maxTick > 0
+      ? Math.min(PREFETCH_COUNT, Math.max(0, maxTick - startTick + 1))
+      : PREFETCH_COUNT;
+    if (count === 0) return;
+    prefetching = true;
+    try {
+      const bytes = await world.invoke('Snapshots', encode({
+        startTick: startTick >>> 0,
+        count,
+      }));
+      if (!bytes || !bytes.length) return;
+      const snaps = decode(bytes);
+      if (!Array.isArray(snaps)) return;
+      for (const s of snaps) {
+        if (s && Number.isFinite(s.tick)) snapCache.set(s.tick, s);
+      }
+    } catch (err) {
+      // 批量接口不可用（旧 native）或参数异常：静默回退单帧拉取，不影响播放。
+      console.warn('[feed] 批量预取失败，回退单帧 SnapshotAt:', err?.message ?? err);
+    } finally {
+      prefetching = false;
+    }
+  }
+
+  /** 拉一帧快照并回调；优先走缓存，未命中走单飞 SnapshotAt。 */
   async function pull(tick) {
+    const cached = snapCache.get(tick);
+    if (cached) {
+      snapCache.delete(tick);                // 消费掉，播过的帧不再留
+      deliver(cached, tick);
+      return;
+    }
+
     pendingTick = tick;
     if (pulling) return;                     // 已有在途拉取：本次合并，等它结束续拉
     pulling = true;
@@ -114,6 +170,12 @@ export async function openPlaybackFeed(onUpdate, options = {}) {
       while (pendingTick != null) {
         const t = pendingTick;
         pendingTick = null;
+        const hit = snapCache.get(t);        // 在途期间预取可能已补齐该帧
+        if (hit) {
+          snapCache.delete(t);
+          deliver(hit, t);
+          continue;
+        }
         // [diag] 请求 + 解码 + onUpdate 三段分点计时，定位到底哪段慢/超时。
         const t0 = performance.now();
         const bytes = await world.invoke('SnapshotAt', encode(t >>> 0));
@@ -127,8 +189,7 @@ export async function openPlaybackFeed(onUpdate, options = {}) {
         const snap = decode(bytes);
         const t2 = performance.now();
         if (t2 - t1 > 100) console.warn('[feed][diag] decode 慢', { tick: t, ms: Math.round(t2 - t1) });
-        if (!maxTick && snap.maxTick) maxTick = snap.maxTick;
-        onUpdate(snap, { playing, speed, currentTick: t });
+        deliver(snap, t);
         const t3 = performance.now();
         if (t3 - t2 > 100) console.warn('[feed][diag] onUpdate(渲染) 慢', { tick: t, ms: Math.round(t3 - t2) });
       }
@@ -154,6 +215,7 @@ export async function openPlaybackFeed(onUpdate, options = {}) {
   function seek(tick) {
     currentTick = clamp(tick);
     reanchor();
+    snapCache.clear();                      // 缓存是连续区间，跳转后全部作废
     lastTick = -1;                          // 强制拉 seek 后的帧（暂停态也能刷新）
     pull(Math.floor(currentTick));
   }

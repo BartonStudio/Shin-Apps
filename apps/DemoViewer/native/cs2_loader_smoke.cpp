@@ -16,9 +16,10 @@ int main(int argc, char** argv) {
 
     auto t0 = std::chrono::steady_clock::now();
     bool ok = DemoLoader::Load(path, store, meta,
-                               [](LoadStage s, const char* step) {
-                                   printf("  [progress] stage=%d step=%s\n",
-                                          static_cast<int>(s), step ? step : "-");
+                               [](LoadStage s, const char* step, Tick readTicks) {
+                                   printf("  [progress] stage=%d step=%s readTicks=%u\n",
+                                          static_cast<int>(s), step ? step : "-",
+                                          static_cast<unsigned>(readTicks));
                                },
                                error);
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(

@@ -101,7 +101,7 @@ struct PlayerIdentity {
     std::uint8_t teamSlot = 0;  // 队伍内槽位 0~4，前端映射颜色（§4.4）
 };
 
-/// 击杀事件（稀疏事件流，供 KillFeed 使用）。
+/// 击杀事件（稀疏事件流，经 SnapshotAt 的 recentKills 供前端击杀流使用）。
 struct KillEvent {
     Tick tick = 0;
     EntityId killer = 0;   // 0 = 无击杀者（环境/自杀）
@@ -154,7 +154,7 @@ public:
         rec.end = end;
         rec.frames = std::move(frames);
         players_[id] = std::move(rec);
-        // 玩家是长命固定节点，不进 lifetimes_（由 PlayerList 固定管理）。
+        // 玩家是长命固定数据，不进短命实体的 lifetimes_ 索引。
     }
 
     void AddEntity(EntityId id, EntityKind kind, Tick begin, Tick end,
@@ -242,8 +242,7 @@ public:
     /// vector 类容器（rounds_/killEvents_/lifetimes_/c4StatusChanges_）是追加式，
     /// 不清会导致比分/击杀/C4 时间线翻倍、tick 顺序错乱；map 类容器按 id 覆盖，
     /// 但两次装载的 id 从相同基数分配，不清会让两场数据混进同一批 id。
-    /// World 子树的 Player/Entity 节点持有 EntityId，数据全部从本 store 现读，
-    /// 因此清空后旧节点读新数据是安全的（名册重初始化走 InitializePlayers）。
+    /// 快照按 tick 现算、不缓存旧节点状态，因此清空后读新数据是安全的。
     void Clear() {
         std::lock_guard<std::mutex> lock(weaponMutex_);
         players_.clear();
@@ -422,7 +421,7 @@ public:
         return ws;
     }
 
-    /// 所有玩家 id（供 PlayerList 一次性装配）。
+    /// 所有玩家 id（smoke 测试 / 工具遍历用）。
     std::vector<EntityId> PlayerIds() const {
         std::vector<EntityId> ids;
         ids.reserve(players_.size());
@@ -437,7 +436,7 @@ public:
     /// 装载完成后不再写入，遍历安全）。
     const std::unordered_map<EntityId, EntityRecord>& Entities() const { return entities_; }
 
-    /// 玩家整场存活区间（PlayerList 创建节点时用）。
+    /// 玩家整场存活区间（smoke 测试 / 工具用）。
     TickInterval PlayerLifetime(EntityId id) const {
         auto it = players_.find(id);
         if (it == players_.end()) return {};
@@ -455,13 +454,13 @@ public:
     }
 
     // =========================================================================
-    // 游标（WorldState 的 snapshot 通道读它；前端本地时钟驱动后 native 侧不再主动写入）
+    // 游标（前端本地时钟驱动后 native 侧不再主动写入；世界快照改走 SnapshotAt(tick)）
     // =========================================================================
     Tick CurrentTick() const { return currentTick_.load(std::memory_order_acquire); }
     void SetCurrentTick(Tick tick) { currentTick_.store(tick, std::memory_order_release); }
 
     // =========================================================================
-    // 存活区间索引（短命实体，供 EntityList 做动态增删）
+    // 存活区间索引（短命实体，SnapshotAt / grenadePaths 按 tick 过滤用）
     // =========================================================================
     struct LifetimeRecord {
         EntityId id;

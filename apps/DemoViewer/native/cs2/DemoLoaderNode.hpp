@@ -10,6 +10,7 @@
 #include <iobject/IRuntimeObject.hpp>
 #include <iobject/Runtime.hpp>
 #include <iobject/Executor.hpp>
+#include <Introspection.hpp>
 
 #include "DemoLoader.hpp"
 #include "Encode.hpp"
@@ -23,9 +24,9 @@
 //
 // 前端协议：
 //   Invoke("Load", "path.dem")        开始装载（装载中重复调用返回 false）
-//   ReadData("progress") → {stage, done, lastError, mapName, maxTick, fileSizeBytes}
+//   ReadData("progress") → {stage, step, readTicks, done, lastError, mapName, maxTick, fileSizeBytes}
 //   ReadData("meta")     → {mapName, maxTick, durationSec, fileSizeBytes}
-//   完成后前端 Invoke World "InitializePlayers" 装配玩家节点（§装配顺序）。
+//   完成后前端订阅 "progress" 事件拿 done（§装配顺序）。
 // =============================================================================
 
 namespace demoviewer {
@@ -48,6 +49,13 @@ public:
     // 注意：必须是 const —— IObject 框架的 readData 回调签名为 const void*，
     // 非 const 成员会被静默忽略，桥层表现为「对象拒绝读取通道」。
     bool ReadData(iobject::DataChannelView channel, iobject::DataReceiver receiver) const {
+        if (channel == "__channel__") return iobject::introspection::Reply(receiver, {
+            {"progress", "装载进度事件后的完整状态（stage/step/done/lastError/地图/tick/大小）"},
+            {"meta", "装载完成的元信息（地图/maxTick/时长/文件大小）"},
+        });
+        if (channel == "__method__") return iobject::introspection::Reply(receiver, {
+            {"Load", "开始装载 demo，args=msgpack 文件路径字符串"},
+        });
         if (channel == "progress") return ReadProgress(receiver);
         if (channel == "meta") return ReadMeta(receiver);
         return false;
@@ -77,6 +85,8 @@ private:
             maxTick_ = 0;
             fileSizeBytes_ = 0;
             lastError_.clear();
+            readTicks_.store(0, std::memory_order_release);
+            progressMaxTick_.store(0, std::memory_order_release);
         }
         // 清空上一场的全部装载产物（无此调用则回合/击杀累加，比分翻倍）
         store_->Clear();
@@ -87,9 +97,13 @@ private:
         worker_ = std::jthread([this, path]() {
             DemoMeta meta;
             std::string err;
-            auto onProgress = [this](LoadStage stage, const char* step) {
+            auto onProgress = [this](LoadStage stage, const char* step, Tick readTicks) {
                 stage_.store(static_cast<std::uint8_t>(stage), std::memory_order_release);
                 step_.store(step ? step : "", std::memory_order_release);
+                readTicks_.store(readTicks, std::memory_order_release);
+                // maxTick_ 要等 Load 返回后才写回元信息；Filling 阶段先从 store 取
+                // （DemoLoader::Load 开头已 SetMaxTick），供前端实时算百分比。
+                progressMaxTick_.store(store_->MaxTick(), std::memory_order_release);
                 // 解析线程不能直接 Publish（IObject 线程亲和：只能在循环线程操作），
                 // 经 iobject::Post 把推送封回循环线程执行。
                 iobject::Post([this]() { PublishProgress(); });
@@ -124,6 +138,8 @@ private:
         nlohmann::json j = {
             {"stage", StageName(stage)},
             {"step", step ? step : ""},
+            {"readTicks", readTicks_.load(std::memory_order_acquire)},
+            {"maxTick", progressMaxTick_.load(std::memory_order_acquire)},
             {"done", stage == LoadStage::Done},
             {"failed", stage == LoadStage::Error},
         };
@@ -149,6 +165,7 @@ private:
         nlohmann::json j = {
             {"stage", StageName(stage)},
             {"step", step ? step : ""},
+            {"readTicks", readTicks_.load(std::memory_order_acquire)},
             {"done", stage == LoadStage::Done},
             {"failed", stage == LoadStage::Error},
             {"lastError", lastError},
@@ -194,6 +211,10 @@ private:
     std::atomic<std::uint8_t> stage_{static_cast<std::uint8_t>(LoadStage::Idle)};
     // 细步骤标签（LoadStep::* 字符串字面量，静态生命周期，atomic 指针安全）
     std::atomic<const char*> step_{nullptr};
+    // 已读 tick 数（player-frames 阶段每 1% 上报，前端算百分比）
+    std::atomic<Tick> readTicks_{0};
+    // 实时的 maxTick（Load 开头已写入 store，前端算百分比用；metaMutex_ 的 maxTick_ 要等完成才写）
+    std::atomic<Tick> progressMaxTick_{0};
 
     // 结果元信息（worker 写 / 主线程读；const ReadData 里要 lock → mutable）
     mutable std::mutex metaMutex_;

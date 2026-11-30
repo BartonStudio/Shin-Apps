@@ -2,6 +2,7 @@
 
 #include "RuntimeHost.hpp"   // LOG_*
 #include "WebviewShell.hpp"
+#include "Introspection.hpp"
 
 #include <iobject/Executor.hpp>
 
@@ -266,6 +267,40 @@ bool WebviewHost::Invoke(iobject::MethodView method, iobject::ByteInput args, io
 
 bool WebviewHost::ReadData(iobject::DataChannelView channel, iobject::DataReceiver receiver) const {
     auto& shell = WebviewShell::GetInstance();
+    if (channel == "__channel__") return iobject::introspection::Reply(receiver, {
+        {"title", "窗口标题（可读写）"},
+        {"size", "窗口尺寸 {width, height}（可读写，写走 DPI 换算）"},
+        {"zoom", "页面缩放系数（可读写）"},
+    });
+    if (channel == "__method__") return iobject::introspection::Reply(receiver, {
+        {"Navigate", "导航到 URL，args={url}"},
+        {"Reload", "刷新页面"},
+        {"GoBack", "后退"},
+        {"GoForward", "前进"},
+        {"Stop", "停止导航"},
+        {"ZoomIn", "放大，args={step}"},
+        {"ZoomOut", "缩小，args={step}"},
+        {"ZoomReset", "重置缩放"},
+        {"Minimize", "最小化窗口"},
+        {"ToggleMaximize", "最大化/还原切换"},
+        {"Restore", "还原窗口"},
+        {"BringToFront", "窗口置前"},
+        {"Close", "关闭窗口"},
+        {"BeginDrag", "系统级拖动窗口（阻塞至鼠标释放，前端 fire-and-forget）"},
+        {"ConfirmExit", "请求确认退出"},
+        {"SetAlwaysOnTop", "置顶开关，args={topmost}"},
+        {"ShowSystemMenu", "弹出系统菜单"},
+        {"SetIcon", "设置窗口图标，args={path}"},
+        {"OpenExternal", "打开外部程序/链接，args={target, args}"},
+        {"OpenFileExplorer", "打开资源管理器，args={path}"},
+        {"OpenFileDialog", "打开文件选择框，返回 {path, canceled}"},
+        {"OpenDevTools", "打开开发者工具"},
+        {"BindHotkey", "绑定全局热键，args={modifiers, key, action}"},
+        {"UnbindHotkey", "解绑全局热键，args={modifiers, key}"},
+        {"SetDownloadDirectory", "设置下载目录，args={dir}"},
+        {"Download", "下载文件，args={url, savePath}"},
+        {"Upload", "上传文件，args={filter}，返回 {path}"},
+    });
     if (channel == "title") {
         ReplyChannel(receiver, shell.GetTitle());
         return true;

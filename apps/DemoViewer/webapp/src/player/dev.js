@@ -8,7 +8,7 @@
 // 生产播放流程走 main.js → player/world.js；本文件只做调试包装。
 // =============================================================================
 import { openWorld, worldApi } from './world.js';
-import { decode } from '@msgpack/msgpack';
+import { decode, encode } from '@msgpack/msgpack';
 import { getClient } from '../iobject.js';
 import { openPlaybackFeed } from '../playback-feed.js';
 
@@ -57,10 +57,10 @@ export function installPlayerDev() {
       return `useCs2Environment = ${v}（下次 loadMap 生效）`;
     },
 
-    /** 直接拉一次当前快照（不经节拍） */
-    async snapshot() {
+    /** 按指定 tick 拉一次快照（默认 30000，不经播放流） */
+    async snapshot(tick = 30000) {
       const w = await getClient().root.getChildItem('World');
-      return decode(await w.readData('snapshot'));
+      return decode(await w.invoke('SnapshotAt', encode(Number(tick) >>> 0)));
     },
 
     /**

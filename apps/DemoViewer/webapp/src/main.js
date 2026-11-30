@@ -401,15 +401,20 @@ function clearLoadError() {
 // progress 是 200ms 轮询驱动的，内容没变时必须跳过，否则 fade 动画会一直重播（闪烁）。
 let lastLoadingText = null;
 let lastLoadingDot = -1;
-function setLoadingText(text, index) {
+// animate=true（默认）：文案/阶段切换，重播淡入动画；
+// animate=false：同一子步骤的百分比刷新，只改文字不碰 class——否则每 1% 都
+// 重播 450ms fade-in，动画永远停在 opacity≈0，文字看起来是空的。
+function setLoadingText(text, index, animate = true) {
   if (!dropzoneLoadingText) return;
   if (text === lastLoadingText && index === lastLoadingDot) return;
   lastLoadingText = text;
   lastLoadingDot = index;
-  dropzoneLoadingText.classList.remove('is-changing');
-  void dropzoneLoadingText.offsetWidth;  // 强制重排，让 fade 动画每次都能重新触发
+  if (animate) {
+    dropzoneLoadingText.classList.remove('is-changing');
+    void dropzoneLoadingText.offsetWidth;  // 强制重排，让 fade 动画重新触发
+    dropzoneLoadingText.classList.add('is-changing');
+  }
   dropzoneLoadingText.textContent = text;
-  dropzoneLoadingText.classList.add('is-changing');
   renderLoadingDots(LOADING_STEPS.length)
     .forEach((dot, i) => dot.classList.toggle('is-on', i === index));
 }
@@ -437,10 +442,10 @@ function playLoading(onDone) {
 
 /* ----------------------------------------------------------------------
  * demo 装载：native Loader 节点（真实解析）
- *   Load → progress 轮询 → meta / Scoreboard.rows / summary → 填 File Loaded 卡片
+ *   Load → progress 事件（done）→ meta / Scoreboard.final / summary → 填 File Loaded 卡片
  * -------------------------------------------------------------------- */
 
-/** 当前装载的 demo 会话（meta/rows/summary），OPEN DEMO 进图时用 mapName */
+/** 当前装载的 demo 会话（meta/rows/summary，rows 来自 Scoreboard.final），OPEN DEMO 进图时用 mapName */
 let currentSession = null;
 
 function basename(path) {
@@ -461,7 +466,7 @@ function formatDuration(sec) {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-/** 填 File Loaded 卡片（数据全部来自 native：meta + Scoreboard rows/summary） */
+/** 填 File Loaded 卡片（数据全部来自 native：meta + Scoreboard final/summary） */
 function fillLoadedCard(session, path) {
   const { meta = {}, rows = {}, summary = {} } = session ?? {};
 
@@ -514,11 +519,29 @@ async function loadDemo(path) {
   lastLoadingDot = -1;
   setLoadingText(STAGE_TEXT.idle, 0);
 
+  // player-frames 进度：native 给的是已读 tick 数，前端算百分比（精度 1%，
+  // 变化不足 1% 不更新文案，避免逐行刷新导致 fade 动画狂闪）。
+  let lastReadPct = -1;
+
   try {
     const session = await loadDemoSession(path, (p) => {
       const stage = p.stage || 'parsing';
       // 有细步骤标签时文案跟随子步骤走，但进度点仍按粗阶段（filling 恒为第 2 点）。
-      const stepText = p.step ? STEP_TEXT[p.step] : null;
+      let stepText = p.step ? STEP_TEXT[p.step] : null;
+      if (p.step === 'player-frames' && Number.isFinite(p.readTicks)) {
+        // maxTick 由 native 在 progress 载荷里给（ReadData 也有），避免前端猜。
+        const maxTick = Number(p.maxTick) || 0;
+        const pct = maxTick > 0 ? Math.min(100, Math.floor((p.readTicks / maxTick) * 100)) : -1;
+        if (pct >= 0 && pct !== lastReadPct) {
+          const isFirst = lastReadPct < 0;   // 首次进入 player-frames：淡入；后续百分比只换字
+          lastReadPct = pct;
+          stepText = `${stepText} ${pct}%`;
+          setLoadingText(stepText, STAGE_INDEX[stage] ?? 0, isFirst);
+          return;
+        }
+        // 百分比未变（或 maxTick 未知）：沿用上一条文案，不重播动画。
+        return;
+      }
       if (stepText) {
         setLoadingText(stepText, STAGE_INDEX[stage] ?? 0);
       } else {

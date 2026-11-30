@@ -6,6 +6,7 @@
 
 #include <iobject/IRuntimeObject.hpp>
 #include <iobject/Runtime.hpp>
+#include <Introspection.hpp>
 
 #include "Encode.hpp"
 #include "EntityStore.hpp"
@@ -32,6 +33,12 @@ public:
     void BindRuntime(iobject::IRuntimeObject* self) { self_ = self; }
 
     bool ReadData(iobject::DataChannelView channel, iobject::DataReceiver receiver) const {
+        if (channel == "__channel__") return iobject::introspection::Reply(receiver, {
+            {"target", "当前观察目标 id（0=自由相机）"},
+        });
+        if (channel == "__method__") return iobject::introspection::Reply(receiver, {
+            {"Spectate", "切换观察目标，args=msgpack uint32 玩家 id（阵亡/不存在返回 false）"},
+        });
         if (channel == "target") return ReadTarget(receiver);
         return false;
     }

@@ -1,8 +1,8 @@
 # CS2 Demo 播放器 · 架构设计（业务类 & 对象树）
 
-> 版本 v0.3 · 日期 2026-11-06
+> 版本 v0.4 · 日期 2026-11-30
 > 配套需求文档：`cs2-demo-player-prd.md`
-> 目标：业务与逻辑全部在 C++ 侧，前端只接收数据渲染。
+> 目标：解析与快照计算在 C++ 侧；播放时钟在前端，前端按 tick 拉快照并渲染。
 
 ---
 
@@ -17,7 +17,7 @@
 | `Publish(DataChannelChanged)` | 状态变更通知 | 通知前端「通道变了，重新读」 |
 | `Connect/Disconnect` 对象树 | 组织对象 | 静态逻辑结构 |
 
-一句话原则：**树是结构，通道是状态，Invoke 是命令，逻辑在叶子节点内部算好，前端只订阅通道拿字节。**
+一句话原则：**树是结构，通道是状态，Invoke 是命令；快照由 World 按 tick 现算，前端本地时钟驱动播放。**
 
 ---
 
@@ -25,45 +25,36 @@
 
 ```
 Root (CSRoot)
-├── Session      DemoSession         元数据 / 加载解析状态
-├── Timeline     Timeline            tick↔时间轴、已解析区间
-├── Playback     PlaybackController  播放/暂停/seek/倍速/回合跳转（游标唯一所有者）
+├── Loader       DemoLoaderNode      Load(path) / progress+meta
 ├── Scoreboard   Scoreboard          比分板聚合视图
-├── KillFeed     KillFeed            击杀播报环形缓冲
-├── POV          CameraController    相机 / 观察目标 / 存活自动切换
-└── World        WorldState          当前 tick 的世界快照（3D 渲染数据源）
-    ├── Teams    TeamList            → CT / T 两支队
-    ├── Rounds   RoundList           → 各回合边界
-    ├── Players  PlayerList          → 各 Player（长命，固定节点）
-    └── Entities EntityList          → Weapon / Grenade / C4（短命，动态增删）
+├── POV          CameraController    相机 / 观察目标
+└── World        WorldState          tick → 全量快照只读查询（3D 渲染数据源）
+    └── 数据存于 EntityStore（玩家/短命实体/击杀/回合/计时），不再挂实体子节点
 ```
 
 ### 各节点职责一句话
 
 | 节点 | 职责 | 关键通道 | 关键命令 |
 | --- | --- | --- | --- |
-| `Session` | demo 元数据、加载/解析状态机 | `meta` | `Load(path)` / `Close` |
-| `Timeline` | tick↔秒换算、已解析区间集合 | `progress` | — |
-| `Playback` | 持有 `currentTick` 游标、播放时钟、倍速、回合跳转 | `state` | `Play` / `Pause` / `Seek` / `SetSpeed` / `PrevRound` / `NextRound` |
-| `World` | 持有不可变 tick 存储 + 游标视图 | （聚合，见实体层） | — |
-| `Scoreboard` | 玩家统计按队伍聚合（KDA/ADR/经济） | `rows` | `ToggleVisible` / `SelectPlayer` |
-| `KillFeed` | 击杀播报环形缓冲、格式化 | `entries` | — |
+| `Loader` | demo 加载状态机与元信息；进度事件带 `readTicks`/`maxTick` | `progress` / `meta` | `Load(path)` |
+| `World` | 在 `EntityStore` 上按 tick 现算全量快照；静态投掷物轨迹另走通道 | `grenadePaths` | `SnapshotAt(tick)` / `Snapshots({startTick,count})` |
+| `Scoreboard` | 玩家统计按队伍聚合（KDA/ADR/经济） | `final` / `summary` / `visible` | `ToggleVisible` |
 | `POV` | 观察目标、存活自动切换规则 | `target` | `Spectate(id)` |
 
 ---
 
 ## 3. 已定关键决策
 
-1. **游标模型**：全应用只有 `PlaybackController` 一个 `currentTick` 权威值，其余节点都是「当前游标处的视图」。跳转/倍速/回合只改这一个游标，再靠事件广播刷新。
-2. **通道粒度**：按渲染单元拆通道（`transform` / `stats` / `trajectory`…），前端按需订阅，禁止「一个 World 大通道返回全部」。
-3. **序列化格式**：通道数据用 **MessagePack 二进制**编码——C++ 侧 `msgpack11`（已 vendored）、前端 `@msgpack/msgpack`（已依赖），与框架桥接协议同一技术栈，零新增依赖（详见 4.8）。
+1. **游标模型**：前端本地时钟是唯一 `currentTick` 权威；播放/暂停/seek/倍速/回合导航只改本地变量。native 不推进游标，只按 tick 提供快照。
+2. **快照粒度**：`World` 以「tick → 该时刻全量快照」为读取单位（`SnapshotAt`，连续区间走 `Snapshots` 批量预取）；静态 `grenadePaths` 保留独立通道，避免重复编码。
+3. **序列化格式**：通道数据用 **MessagePack 二进制**编码——C++ 侧 `nlohmann::json::to_msgpack`、前端 `@msgpack/msgpack`（已依赖），与框架桥接协议同一技术栈，零新增依赖（详见 4.8）。
 4. **统计存储**：**每 tick 快照**（内存换 seek 速度，简单可靠）。
 5. **子弹弹道**：不渲染，**不设 `Projectile` 类**。
 6. **标识定夺**：种类/状态类小枚举用 **int**；武器等外部标识用 **字符串 id**（详见 4.8）。
 7. **朝向**：用**欧拉角（pitch/yaw，roll 恒 0）**，前端渲染时自行转四元数插值（详见 4.7）。
 8. **内存**：每 tick 快照不设上限，极限加时 ~90 分钟约 200~250 MB，可接受；坚持 `float32`/`uint16` 紧凑类型即可。
-9. **所有权**：`Runtime::make<T>()` 返回节点由 C++ `delete`；业务对象用 `shared_ptr` 承载；短命实体频繁 Connect/Disconnect，注意不泄漏。
-10. **线程**：解析线程（后台写存储）与主线程（游标推进/前端读）分离，`WorldState` 存储需线程安全（`kThreadSafe=true` 或加锁）。
+9. **所有权**：`CSRoot` 唯一持有 `EntityStore` 的 `shared_ptr`；Loader 持非 const 灌数据，World/Scoreboard/POV 持 const 只读。节点不再按实体拆分，生命周期由 `CSRoot` 管理。
+10. **线程**：解析线程后台写存储；前端在渲染线程按 tick 拉快照。`WorldState` 只做只读查询（`kThreadSafe=true`），不缓存游标状态。
 
 ---
 
@@ -75,8 +66,8 @@ Root (CSRoot)
 
 CS2 demo 是 64 tick/s 的离散时间序列，且要求能随时 seek 回跳。因此实体层采用两层结构：
 
-- **存储层（内部，不在对象树上）**：`EntityStore` 持有解析出的全部实体的**不可变时间序列数据**（按实体 id 索引，每 tick 快照）。
-- **视图层（对象树节点）**：树上的实体节点**不自己存数据**，只持有「存储引用 + 实体 id」，`ReadData` 时按当前游标 tick 从存储取值返回。
+- **存储层（内部，不在对象树上）**：`EntityStore` 持有解析出的全部实体/事件的**不可变时间序列数据**。
+- **查询层（对象树节点）**：`WorldState` 不挂实体子节点；`Invoke("SnapshotAt", tick)` 从 store 现算该 tick 的全量快照，`Snapshots` 批量返回连续帧。
 
 ```
                 ┌─────────────────────────────────────────┐
@@ -86,13 +77,12 @@ CS2 demo 是 64 tick/s 的离散时间序列，且要求能随时 seek 回跳。
                                    ▲ 按 (实体id, tick) 查询
         ┌──────────────────────────┴──────────────────────┐
         │  WorldState（对象树节点）                          │
-        │  持有 store 引用 + 当前游标 tick                    │
-        │    ├── Players/Player(id)   → 视图，ReadData 时查表 │
-        │    └── Entities/Grenade(id) → 视图，短命动态增删     │
+        │  SnapshotAt(tick) / Snapshots(startTick, count)   │
+        │  → players / entities / recentKills / round/...   │
         └─────────────────────────────────────────────────┘
 ```
 
-好处：seek 天然支持（查任意 tick 即可）、存储不可变无并发写冲突、树节点是轻量视图。
+好处：seek 天然支持（查任意 tick 即可）、存储不可变无并发写冲突、`WorldState` 不持有可失效的实体节点状态。
 
 ### 4.2 基础类型
 
@@ -111,115 +101,43 @@ struct ViewAngle { float pitch, yaw; };     // 欧拉角，roll 恒 0 不存
 struct TickInterval { Tick begin; Tick end; };  // [begin, end)
 ```
 
-### 4.3 实体基类 `Entity`
+### 4.3 实体数据（不再建实体节点）
 
-所有实体共享的共性：唯一 id、种类、队伍、存活区间、当前 tick 的 transform。
+实体数据只存在于 `EntityStore`；`Player` / `Weapon` / `Grenade` / `C4Bomb` 这些只读视图节点已移除。前端从 `World.SnapshotAt(tick)` 的 `players[]` / `entities[]` 数组按 id 渲染，短命实体按 `kind` 区分（1 Weapon / 2 Grenade / 3 C4）。
 
-```cpp
-class Entity {
-public:
-    static constexpr bool kThreadSafe = true;
-    static void RegisterTypes(iobject::TypeBuilder<Entity>& types); // 暴露 As<Entity>()
-
-    void BindRuntime(iobject::IRuntimeObject* self);
-    bool ReadData(iobject::DataChannelView channel, iobject::DataReceiver receiver) const;
-
-    EntityId      id() const;
-    EntityKind    kind() const;
-    TickInterval  lifetime() const;
-    bool          aliveAt(Tick tick) const;
-
-private:
-    const EntityStore* store_;   // 指向 WorldState 的存储
-    EntityId           id_;
-};
-```
-
-**基类通用通道**（编码为 msgpack map，字段名作 key，见 4.8）：
-
-| 通道 | 内容 | 字段 |
-| --- | --- | --- |
-| `identity` | 身份与种类 | `id`(uint32)、`kind`(int)、`team`(int)、`owner`(uint32) |
-| `lifetime` | 存活区间 | `begin`(tick)、`end`(tick)、`alive`(bool) |
-| `transform` | 当前 tick 姿态 | `tick`、`pos`[x,y,z](float32)、`view`[pitch,yaw](float32) |
-
-### 4.4 各实体子类
-
-#### Player（玩家）——长命，固定节点
-
-| 项 | 内容 |
+| 数据 | 关键字段 |
 | --- | --- |
-| 生命周期 | 整场固定（在 `Players` 下建一次） |
-| 身份 | 名字、steamId、队伍 CT/T |
-| 统计 | K / D / A / ADR / 经济 / 是否存活（当前 tick 累计值） |
-| 姿态 | 位置 + 朝向（相机切视角 + 3D 渲染） |
-| 通道 | `identity` `stats` `transform` `weapon` |
-| `identity` 字段 | `name`(string) `steamId`(string，超 2^53 必须字符串) `team`(int) `teamSlot`(uint8，队伍内槽位→前端映射颜色) |
-| `stats` 字段 | `kills` `deaths` `assists` `adr`(float32) `money` `alive`(bool) |
-| `weapon` 字段 | `active`(string，武器 id) `clipAmmo`(当前弹匣子弹) `reserveMagazines`(备用弹匣数) |
-| 命令 | 无（切视角走 `POV.Spectate`，玩家是只读视图） |
+| `players[]` | `id` / `name` / `team` / `teamSlot` / `pos` / `view` / `alive` / `weapon` / KDA / 经济 / `hasDefuser` |
+| `entities[]` | `id` / `kind` / `pos`（存活短命实体） |
+| `c4` | 状态机 + 相位进度（安装/拆除/打断原因） |
+| `recentKills[]` | `tick` / `killer` / `victim`（均为 id）/ `weapon` / `headshot` |
+| `round` / `score` | 当前回合、截至 tick 的比分与 `roundSpans` |
 
-**统计存储策略**：每 tick 快照（决策 4），seek 时直接下标取值，O(1)。
+> steamId 是 64 位整数，超过 JS `Number` 的 2^53 安全精度，按字符串传；前端只消费快照中的 id→name 映射，不直接依赖 steamId。
 
-#### Weapon（武器）
+### 4.4 投掷物静态轨迹与 C4 相位
 
-| 项 | 内容 |
-| --- | --- |
-| 生命周期 | 跟随持有者；掉落时成为独立短命实体 |
-| 属性 | 武器字符串 id、持有者 id（null = 掉落）、掉落位置 |
-| 通道 | `state` |
-| `state` 字段 | `weapon`(string id) `owner`(uint32) `dropped`(bool) `dropPos`[x,y,z] |
+- `grenadePaths` 是全场静态数据通道（轨迹点/时序/烟球火区半径），前端按实体 id 指纹去重、懒加载；`GrenadeSpec` 不随 tick 变。
+- C4 状态由 `c4.state` 与 `c4.phase` 输出：前者是携带/安放状态与落点/倒计时，后者是安装/拆除的相位进度与打断原因；都由事件 + 固定时长在 C++ 侧现算。
+- 子弹/弹道不渲染，**不设 `Projectile` 类**（决策 5）。
 
-#### Grenade / Throwable（投掷物）——短命，动态增删
+### 4.5 实体显隐与生命周期
 
-| 项 | 内容 |
-| --- | --- |
-| 子类型 | HE / Flash / Smoke / Molotov / Decoy |
-| 属性 | 类型(int)、投掷者、轨迹点（抛→落/爆）、效果参数、起效 tick |
-| 通道 | `trajectory` `effect` |
-| `trajectory` 字段 | `throwTick` `detonateTick` `points`[[x,y,z]…] |
-| `effect` 字段 | `type`(int) `detonateTick` `radius`(smoke) / `area`[[x,y,z]…](fire) |
+短命实体不再通过 `Connect/Disconnect` 子节点通知前端；`WorldState::SnapshotAt(tick)` 按 `EntityStore::Lifetimes()` 的存活区间过滤当前 tick 的实体，前端按快照 id 集合做增量 diff（新增则建渲染对象，消失则释放）。
 
-**逻辑边界**：轨迹路径点（抛→落/爆的完整路径）由 C++ 计算好，前端只画线；烟雾范围/燃烧区域由 C++ 给出几何参数，前端只渲染覆盖物。
-
-#### C4Bomb（C4）——短命，动态增删
-
-| 项 | 内容 |
-| --- | --- |
-| 状态机 | `carried → dropped → planted → defused/exploded` |
-| 属性 | 携带者、安放位置/安放 tick、爆炸 tick（倒计时）、是否拆除 |
-| 通道 | `state` |
-| `state` 字段 | `status`(int) `carrier`(uint32) `plantPos`[x,y,z] `plantTick` `explodeTick` `defused`(bool) |
-
-> 子弹/弹道不渲染，**不设 `Projectile` 类**（决策 5）。
-
-### 4.5 动态增删机制
-
-`EntityList` 节点职责：
-
-- 内部维护 `map<EntityId, IRuntimeObject*>` 子节点。
-- 维护「实体存活区间索引」，游标跨越某实体的 `begin`/`end` tick 时才增删（**不要每个 tick 都遍历增删**）。
-  - 进入存活区间 → `Connect("<kind>:<id>", node)`
-  - 离开存活区间 → `Disconnect("<kind>:<id>")`
-- 前端订阅 `ChildConnected` / `ChildDisconnected` 事件，据此增删渲染对象（PRD F3/F8：手雷等在其存活区间显示，之后消失）。
-
-命名规则：`Connect` 的名字不能含 `.` 且单层，用 `"grenade:12"`、`"c4:1"` 这类 `种类:实体id` 的扁平名。
-
-### 4.6 数据流（节拍机制）
-
-每 tick（64/s）对所有实体发布 `DataChannelChanged` 会消息洪泛。采用「**节拍 + 批量读**」：
+### 4.6 数据流（前端本地时钟 + 批量快照）
 
 ```
-PlaybackController.currentTick 变化
-  → 发布 DataChannelChanged("state")   ← 唯一的节拍信号（事件帧自带 state 字节快照）
-  → 前端收到，知道 tick 变了
-  → 前端按需批量 ReadData：World 下各实体的 transform / stats / trajectory ...
-  → 渲染刷新
+前端 localTick = 锚点 + performance.now() 流逝 × tickrate × 倍速
+  → 播放/暂停/seek/倍速只改本地变量
+  → 当前 tick 命中 snapCache 则直接交付；未命中走 World.SnapshotAt(tick)
+  → 缓存见底时异步 Invoke World.Snapshots({startTick, count})，预取连续帧
+  → onUpdate(snap, state) 同步渲染（玩家 + 实体 + HUD）→ RAF 循环 renderer.render()
 ```
 
-- **节拍源只有一个**：`Playback.state` 通道。
-- 实体节点是「读时查表」的被动视图，不需要自己在每次 tick 变化时主动发布变更。
-- 前端每帧最多读一次（前端做帧率节流），C++ 侧无洪泛。
+- **游标权威只有一个**：前端 `playback-feed.js` 的本地时钟；native 不发布播放节拍。
+- `Snapshots` 单次上限 256 帧，前端一次预取 64 帧、阈值 16 帧补批；seek 清空缓存。
+- 单帧 `SnapshotAt` 与批量 `Snapshots` 共用 `BuildSnapshotJson(tick)`，保证两条路径数据同构。
 
 ### 4.7 transform 朝向与插值边界（重要）
 
@@ -278,34 +196,31 @@ map {
 
 > 关键：坚持 `float32`/`uint16` 紧凑类型，勿用 `double`/`int32`（会翻倍到 500MB+）。
 
-### 4.10 World 子树：三个容器类
+### 4.10 节点职责：加载 / 查询 / 聚合 / 视角
 
-「World」子树由三个容器类撑起来，分别承担「承上、启下、分治」：
-
-| 类 | 角色 | 职责 |
+| 节点 | 角色 | 职责 |
 | --- | --- | --- |
-| `PlaybackController` | 承上：游标唯一所有者 | 持有 `currentTick`、播放/暂停/倍速/回合导航，游标变化时发布 `DataChannelChanged("state")` 节拍 |
-| `WorldState` | 启下：存储 + 游标视图分水岭 | 持有 `shared_ptr<EntityStore>`，挂 `Players`/`Entities` 子节点，暴露 store 与游标给实体视图 |
-| `PlayerList` / `EntityList` | 分治：长命 vs 短命 | 玩家一次性装配；投掷物/武器/C4 随 tick 增删 |
+| `DemoLoaderNode` | 装载 | `Load(path)` 后台解析并灌入 `EntityStore`；`progress` 事件带 `readTicks`/`maxTick` |
+| `WorldState` | 查询 | 持 `const EntityStore*`，按 tick 现算 `SnapshotAt` / `Snapshots`；静态轨迹走 `grenadePaths` |
+| `Scoreboard` | 聚合 | 从 `EntityStore` 末 tick / 回合数据产出 `final` / `summary` / `visible` |
+| `CameraController` | 视角 | 观察目标与存活自动切换；命令 `Spectate(id)` |
 
-**PlaybackController**（单一游标）：跳转/倍速/回合导航全部收敛为「改一个 `currentTick`」，其余节点都是消费者、跟随游标刷新——避免多头状态打架。
+**前端本地时钟**：播放/暂停/seek/倍速/回合导航全部收敛为「改本地变量」，native 不持有游标——避免多头状态打架。
 
-**WorldState**（所有权分水岭）：`EntityStore` 用 `shared_ptr` 在 WorldState 与 PlaybackController 间共享；实体节点只持 `const EntityStore*` 裸指针，生命周期由 shared_ptr 保证。「视图不存数据、读时查表」由此成立。
-
-**PlayerList vs EntityList**（生命周期分治）：玩家整场固定、建一次不动；投掷物/武器/C4 短命、随 tick 增删。两者生命周期策略不同，故拆开，`EntityList::SyncToTick` 里 `skip Player`。
+**WorldState**（只读查询）：`EntityStore` 由 `CSRoot` 独占 `shared_ptr`，`WorldState` 只持 `const` 裸指针并按 tick 现算快照；不缓存旧节点状态，因此 `Clear()` 后重装载安全。
 
 ### 4.11 其余业务节点与域根
 
 | 节点 | 文件 | 职责 | 通道 / 命令 |
 | --- | --- | --- | --- |
-| `Scoreboard` | `Scoreboard.hpp` | 玩家统计按队伍（CT/T）聚合，纯只读视图 | `rows` / `visible`；命令 `ToggleVisible` |
-| `KillFeed` | `KillFeed.hpp` | 击杀播报环形缓冲 + 格式化 | `entries`（最近 8 条） |
+| `DemoLoaderNode`（Loader） | `DemoLoaderNode.hpp` | demo 装载状态机与元信息 | `progress` / `meta`；命令 `Load(path)` |
+| `Scoreboard` | `Scoreboard.hpp` | 玩家统计按队伍（CT/T）聚合，纯只读视图 | `final` / `summary` / `visible`；命令 `ToggleVisible` |
 | `CameraController`（POV） | `CameraController.hpp` | 观察目标 + 存活自动切换 | `target`；命令 `Spectate(id)` |
 | `CSRoot` | `CSRoot.hpp` | 域根：组合 Logger + 唯一持有 `shared_ptr<EntityStore>` + 挂业务子树 | 转发 `Invoke("Log")` |
 
-**所有权约定**：`CSRoot` 唯一持有 `shared_ptr<EntityStore>`；其余节点只持裸指针（`PlaybackController` 持非 const 以写游标，其余持 `const` 只读）。生命周期由 `CSRoot` 的 shared_ptr 保证。
+**所有权约定**：`CSRoot` 唯一持有 `shared_ptr<EntityStore>`；其余节点只持裸指针（`DemoLoaderNode` 持非 const 用于灌入解析数据，World / Scoreboard / POV 等视图节点持 `const` 只读）。游标由前端本地时钟驱动，native 侧不再写入。生命周期由 `CSRoot` 的 shared_ptr 保证。
 
-**装配时序**：`MakeRoot` 返回 `CSRoot` → 框架回调 `BindRuntime`（创建并挂载 Playback/World/Scoreboard/KillFeed/POV）→ 解析器灌数据进 `store()` → `world()->InitializePlayers()`。
+**装配时序**：`MakeRoot` 返回 `CSRoot` → 框架回调 `BindRuntime`（创建并挂载 World/Scoreboard/POV/Loader）→ 解析器灌数据进 `store()` → 前端等 `progress.done` 读 meta / Scoreboard，并按 tick Invoke `World.SnapshotAt` 开始播放。
 
 **Scoreboard 与 POV 的分工**：玩家名点击切视角由前端直接调 `POV.Spectate(id)`，不走 Scoreboard（比分板只负责展示，无 SelectPlayer 命令）。
 

@@ -2,19 +2,18 @@
 
 #include <iobject/IRuntimeObject.hpp>
 #include <iobject/Runtime.hpp>
+#include <Introspection.hpp>
 
 #include "Encode.hpp"
-#include "EntityList.hpp"
 #include "EntityStore.hpp"
 #include "EntityTypes.hpp"
-#include "PlayerList.hpp"
 
 // =============================================================================
-// 世界状态节点 —— 「存储 + 游标视图」的分水岭（架构文档 §4.1）
+// 世界状态节点 —— tick → 该时刻完整世界快照的只读查询（架构文档 §4.1）
 //
-// 上面是 Playback（游标来源），下面是实体视图。WorldState 不拥有存储（只持只读裸指针，
-// 所有权归 CSRoot 的 shared_ptr），实体节点经它拿到 store 引用 + 当前游标。
-// 同时作为父容器，挂 Players（PlayerList）与 Entities（EntityList）。
+// 不拥有存储（持只读裸指针，所有权归 CSRoot 的 shared_ptr）。
+// 游标权威在前端：外部 Invoke("SnapshotAt", tick) 按指定 tick 拉取全量快照，
+// 整帧数据由 SnapshotAt 现算（玩家/短命实体/击杀/回合/计时），前端自己按 id 渲染。
 // =============================================================================
 
 namespace demoviewer {
@@ -22,60 +21,34 @@ namespace demoviewer {
 class WorldState {
 public:
     static constexpr bool kThreadSafe = true;
+    /// 批量快照单次上限：防止一次 Invoke 塞爆消息通道 / 前端内存。
+    static constexpr std::uint32_t kMaxBatchSnapshots = 256;
 
     explicit WorldState(const EntityStore* store) : store_(store) {}
 
-    ~WorldState() {
-        delete players_;
-        delete entities_;
-    }
-
     static void RegisterTypes(iobject::TypeBuilder<WorldState>& /*types*/) {}
 
-    void BindRuntime(iobject::IRuntimeObject* self) {
-        self_ = self;
-        if (!players_) {
-            players_ = iobject::Runtime::make<PlayerList>(store_);
-            if (!self_->Connect("Players", players_)) {
-                delete players_;
-                players_ = nullptr;
-            }
-        }
-        if (!entities_) {
-            entities_ = iobject::Runtime::make<EntityList>(store_);
-            if (!self_->Connect("Entities", entities_)) {
-                delete entities_;
-                entities_ = nullptr;
-            }
-        }
-    }
+    void BindRuntime(iobject::IRuntimeObject* self) { self_ = self; }
 
     const EntityStore& store() const { return *store_; }
 
     /// ---- 数据通道 ----
-    /// snapshot：当前游标时刻的整场世界快照（节拍=变脏信号，数据走拉取，
-    /// 与 progress 通道契约一致：Publish 只发信号、不捎载荷）。
     /// grenadePaths：全量投掷物静态轨迹（spec 不随 tick 变，前端在投掷物
     /// 实体集合变化时拉取一次，画轨迹线/烟球/火区）。
     bool ReadData(iobject::DataChannelView channel, iobject::DataReceiver receiver) const {
-        if (channel == "snapshot") return SnapshotAt(store_->CurrentTick(), receiver);
+        if (channel == "__channel__") return iobject::introspection::Reply(receiver, {
+            {"grenadePaths", "全场投掷物静态轨迹（轨迹点/时序/烟球火区半径）"},
+        });
+        if (channel == "__method__") return iobject::introspection::Reply(receiver, {
+            {"SnapshotAt", "按指定 tick 拉全量世界快照，args=msgpack uint32 tick"},
+            {"Snapshots", "批量连续帧，args=msgpack {startTick, count}，返回快照数组"},
+        });
         if (channel == "grenadePaths") return ReadGrenadePaths(receiver);
         return false;
     }
 
-    /// 一次性装配玩家节点（需在玩家数据加载完成后、前端连接前调用）。
-    void InitializePlayers() {
-        if (players_) players_->As<PlayerList>()->Initialize();
-    }
-
     // ---- 命令入口（前端 Invoke）----
     bool Invoke(iobject::MethodView method, iobject::ByteInput args, iobject::DataReceiver result) {
-        if (method == "InitializePlayers") {
-            // 装载完成后的装配触发点：Loader 节点报 done → 前端 Invoke 本方法。
-            InitializePlayers();
-            result(iobject::ByteView{});
-            return true;
-        }
         if (method == "SnapshotAt") {
             // 前端本地时钟驱动：按指定 tick 拉全量世界快照（纯只读、不走游标、
             // 不发信号）。args = msgpack 无符号 tick。
@@ -86,16 +59,29 @@ public:
             }
             return false;
         }
+        if (method == "Snapshots") {
+            // 批量连续帧：args = msgpack {startTick: uint32, count: uint16}；
+            // 返回 msgpack 数组 [snap(start), snap(start+1), ...]，每项与 SnapshotAt 同构。
+            // 供前端缓冲预取（把每帧一次 IO 降到每 count 帧一次）；seek/未命中仍走单帧。
+            auto j = nlohmann::json::from_msgpack(args.begin(), args.end());
+            if (!j.is_object()) return false;
+            auto itStart = j.find("startTick"), itCount = j.find("count");
+            if (itStart == j.end() || itCount == j.end()) return false;
+            if (!itStart->is_number_unsigned() || !itCount->is_number_unsigned()) return false;
+
+            const Tick start = static_cast<Tick>(itStart->get<std::uint32_t>());
+            const std::uint32_t count = itCount->get<std::uint32_t>();
+            if (count == 0 || count > kMaxBatchSnapshots) return false;
+
+            nlohmann::json arr = nlohmann::json::array();
+            for (std::uint32_t i = 0; i < count; ++i) {
+                arr.push_back(BuildSnapshotJson(start + i));
+            }
+            SendBytes(EncodeMsgPack(arr), result);
+            return true;
+        }
         return false;
     }
-
-    /// 短命实体动态增删同步（游标变化时驱动）。
-    void SyncEntities(Tick tick) {
-        if (entities_) entities_->As<EntityList>()->SyncToTick(tick);
-    }
-
-    iobject::IRuntimeObject* players() const { return players_; }
-    iobject::IRuntimeObject* entities() const { return entities_; }
 
 private:
     /// 指定 tick 时刻的世界快照：在场玩家（位姿/武器/KDA/经济）+ 存活短命实体
@@ -103,6 +89,13 @@ private:
     /// 2=Grenade 3=C4（EntityKind 原值）。killer/victim 只给 id，
     /// 前端用 snapshot.players 的 id→name 映射还原名字。
     bool SnapshotAt(Tick tick, iobject::DataReceiver receiver) const {
+        SendBytes(EncodeMsgPack(BuildSnapshotJson(tick)), receiver);
+        return true;
+    }
+
+    /// 纯函数：指定 tick 的单帧快照 JSON。单帧 SnapshotAt 与批量 Snapshots 共用，
+    /// 不碰 receiver / 不编码，保证两条路径加工逻辑完全一致。
+    nlohmann::json BuildSnapshotJson(Tick tick) const {
         const auto ws = store_->SnapshotAt(tick);
 
         nlohmann::json players = nlohmann::json::array();
@@ -247,7 +240,7 @@ private:
             rounds.push_back({{"index", r.index}, {"startTick", r.startTick}});
         }
 
-        SendBytes(EncodeMsgPack(nlohmann::json{
+        return nlohmann::json{
             {"tick", tick},
             {"maxTick", store_->MaxTick()},
             {"round", std::move(round)},
@@ -258,25 +251,14 @@ private:
             {"players", std::move(players)},
             {"entities", std::move(entities)},
             {"recentKills", std::move(kills)},
-        }), receiver);
-        return true;
+        };
     }
 
-    const EntityStore* store_ = nullptr;
-    iobject::IRuntimeObject* self_ = nullptr;
-    iobject::IRuntimeObject* players_ = nullptr;   // PlayerList 节点
-    iobject::IRuntimeObject* entities_ = nullptr;  // EntityList 节点
-
-    /// 全量投掷物静态轨迹（GrenadeSpec 不随 tick 变）。输出：
-    /// { "<entityId>": { sub, thrower, trajectory:[[x,y,z]...], radius, fireArea:[[..]..] } }
-    /// trajectoryPoints 与 trajectoryTicks 一一对应，前端画线只需要 points。
     bool ReadGrenadePaths(iobject::DataReceiver receiver) const {
         nlohmann::json paths = nlohmann::json::object();
-        const auto& all = store_->Entities();
-        for (auto it = all.begin(); it != all.end(); ++it) {
-            const EntityId id = it->first;
-            const EntityRecord& rec = it->second;
-            if (rec.kind != EntityKind::Grenade) continue;
+        for (const auto& lt : store_->Lifetimes()) {
+            if (lt.kind != EntityKind::Grenade) continue;
+            const EntityId id = lt.id;
             const GrenadeSpec* gs = store_->GrenadeSpecAt(id);
             if (!gs) continue;
             nlohmann::json traj = nlohmann::json::array();
@@ -297,6 +279,9 @@ private:
         SendBytes(EncodeMsgPack(nlohmann::json{{"paths", std::move(paths)}}), receiver);
         return true;
     }
+
+    const EntityStore* store_ = nullptr;
+    iobject::IRuntimeObject* self_ = nullptr;
 };
 
 } // namespace demoviewer

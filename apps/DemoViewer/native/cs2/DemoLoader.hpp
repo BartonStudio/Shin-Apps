@@ -56,8 +56,10 @@ namespace LoadStep {
 
 class DemoLoader {
 public:
-    // onProgress(stage, step)：stage 粗阶段、step 细步骤标签（可为 null）。
-    using ProgressFn = std::function<void(LoadStage stage, const char* step)>;
+    // onProgress(stage, step, readTicks)：stage 粗阶段、step 细步骤标签（可为 null）、
+    // readTicks = 已处理的 tick 数（仅 player-frames 阶段逐 1% 上报，其余步骤传 0；
+    // 前端自行按 readTicks/maxTick 算百分比，避免 native 塞静态标签）。
+    using ProgressFn = std::function<void(LoadStage stage, const char* step, Tick readTicks)>;
 
     /// 把 path 指向的 demo 灌进 store。失败返回 false 且 error 带说明。
     static bool Load(const std::string& path, EntityStore& store, DemoMeta& meta,
@@ -87,7 +89,7 @@ public:
             error = "demo_max_tick = 0（空录像或解析异常）";
             return false;
         }
-        if (onProgress) onProgress(LoadStage::Parsing, LoadStep::Roster);
+        if (onProgress) onProgress(LoadStage::Parsing, LoadStep::Roster, 0);
 
         // ---- 1. 名册：steamid → EntityId（内部自增 1..n）----
         const int64_t rosterN = demo_roster_count(h);
@@ -124,7 +126,7 @@ public:
         }
 
         // ---- 2. 玩家快照（列转行）+ 武器切换检测 ----
-        if (onProgress) onProgress(LoadStage::Filling, LoadStep::PlayerFrames);
+        if (onProgress) onProgress(LoadStage::Filling, LoadStep::PlayerFrames, 0);
         const int64_t N = demo_col_len(h, DEMO_PASS_PLAYER);
         if (N <= 0) {
             error = "玩家趟无数据";
@@ -261,12 +263,21 @@ public:
             builds.emplace_back(nTicks);
 
         // 行主循环：行序 = tick 优先、每 tick 内玩家稳定（步骤 2 已验证）。
+        // 进度上报：每推进 1% 的 maxTick 发一次 readTicks，前端算百分比（精度 1%）。
+        // 注意即使 sid 未命中/超范围的行也先按 t 判进度（行序 tick 优先，t 单调不减）。
+        const Tick reportStep = std::max<Tick>(1, meta.maxTick / 100);
+        Tick nextReportTick = reportStep;
         for (int64_t i = 0; i < N; ++i) {
+            const Tick t = static_cast<Tick>(ptick[i]);
+            if (onProgress && t >= nextReportTick) {
+                onProgress(LoadStage::Filling, LoadStep::PlayerFrames, t);
+                // 跳过中间阈值（行可能一次跨多个 1%），保证发的是刚跨过的刻度。
+                while (nextReportTick <= t) nextReportTick += reportStep;
+            }
             auto sidIt = sidToId.find(psid[i]);
             if (sidIt == sidToId.end()) continue;
             const EntityId id = sidIt->second;
             PlayerBuild& b = builds[id - 1];
-            const Tick t = static_cast<Tick>(ptick[i]);
             if (t > meta.maxTick) continue;
             PlayerSnapshot& s = b.frames[t];
 
@@ -352,7 +363,7 @@ public:
         }
 
         // ---- 3. 击杀事件 ----
-        if (onProgress) onProgress(LoadStage::Filling, LoadStep::KillEvents);
+        if (onProgress) onProgress(LoadStage::Filling, LoadStep::KillEvents, 0);
         const int64_t deathN = demo_event_count(h, "player_death");
         for (int64_t i = 0; i < deathN; ++i) {
             KillEvent e;
@@ -390,7 +401,7 @@ public:
         }
 
         // ---- 3b. round_start tick（地上武器生命周期封口 + 回合表构建）----
-        if (onProgress) onProgress(LoadStage::Filling, LoadStep::Rounds);
+        if (onProgress) onProgress(LoadStage::Filling, LoadStep::Rounds, 0);
         std::vector<Tick> roundStarts;
         {
             const int64_t rsN = demo_event_count(h, "round_start");
@@ -458,7 +469,7 @@ public:
         //   合成 id 空间：0x10000000 + gid*4 + 段序（与投掷物 0x20000000 段隔离）。
         //   段尾 = min(下次被捡起的持有行 tick, 下一个 round_start)——
         //   行是稀疏流，躺在地上不动的枪不会再出行，用回合开始封口。
-        if (onProgress) onProgress(LoadStage::Filling, LoadStep::GroundWeapons);
+        if (onProgress) onProgress(LoadStage::Filling, LoadStep::GroundWeapons, 0);
         for (auto& [gid, gb] : ground) {
             if (gb.rows.empty()) continue;
             const std::vector<Tick>& owned = gb.ownedTicks;
@@ -500,7 +511,7 @@ public:
         // ---- 3d. 投掷物灌库：按「实体 id + 连续段」切分（与前端 worker 同款规则）----
         //   游戏会跨回合复用实体 id：tick 间隔 > 32 即断开新段；有效点 < 3 的段丢弃。
         //   合成 id：0x20000000 + 全局段序号。
-        if (onProgress) onProgress(LoadStage::Filling, LoadStep::Grenades);
+        if (onProgress) onProgress(LoadStage::Filling, LoadStep::Grenades, 0);
         {
             constexpr Tick kTrajectoryGap = 32;
             std::uint32_t runCounter = 0;
@@ -561,7 +572,7 @@ public:
         }
 
         // ---- 3e. C4 状态机：bomb_* 事件 → 稀疏状态变更 + 静态 spec ----
-        if (onProgress) onProgress(LoadStage::Filling, LoadStep::C4);
+        if (onProgress) onProgress(LoadStage::Filling, LoadStep::C4, 0);
         {
             // 每个事件记录「本次 plant 自己的落点」：plantPos 是整场单例（C4Spec
             // 只存最后一次），但 C4 实体帧构建需要按 tick 历史化——否则历史回合
@@ -869,7 +880,7 @@ public:
         }
 
         // ---- 4. 灌入玩家（数据在本地缓冲里齐了再一次性进 store）----
-        if (onProgress) onProgress(LoadStage::Filling, LoadStep::Finalize);
+        if (onProgress) onProgress(LoadStage::Filling, LoadStep::Finalize, 0);
         const Tick end = meta.maxTick + 1;
         for (int64_t i = 0; i < rosterN; ++i) {
             const EntityId id = static_cast<EntityId>(i + 1);

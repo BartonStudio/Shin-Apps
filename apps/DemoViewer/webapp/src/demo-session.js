@@ -7,9 +7,9 @@
 //                   └ 载荷 {stage, step, done, failed}（EventPayloadData 自带字节）
 //                 ReadData("progress") → {stage, step, done, failed, lastError, mapName, maxTick, fileSizeBytes}
 //                 ReadData("meta")     → {mapName, maxTick, durationSec, fileSizeBytes}
-//   Root/Scoreboard ReadData("rows")    → {ct:[{name,kills,deaths,assists,adr,money,alive}], t:[…]}
-//                   ReadData("summary") → {ct, t, rounds, total, mapName, maxTick}
-//   Root/World    Invoke("InitializePlayers")        解析完成后装配玩家节点
+//   Root/Scoreboard ReadData("final")   → {ct:[{name,kills,deaths,assists,adr,money,alive}], t:[…]}
+//                   ReadData("summary") → {ct, t, rounds, total, mapName, maxTick, roundSpans}
+//   Root/World    Invoke("SnapshotAt", tick)         按 tick 拉全量世界快照
 //
 // 通道载荷是 C++ 侧 EncodeMsgPack 的 MessagePack，这里用 @msgpack/msgpack 解码。
 // =============================================================================
@@ -35,14 +35,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /**
  * 装载一个 demo 并返回真实元信息 + 战绩数据。
  * @param {string} path demo 绝对路径（native 侧读取）
- * @param {(p: {stage:string, mapName:string}) => void} [onProgress]
+ * @param {(p: {stage:string, step:string, readTicks:number, maxTick:number}) => void} [onProgress]
  * @returns {Promise<{meta: object, rows: object, summary: object}>}
  */
 export async function loadDemoSession(path, onProgress) {
   const loader = await node('Loader');
 
   // 订阅 native 主动推送的 "progress" 事件（EventPayloadData 自带精简载荷
-  // {stage, step, done, failed}）。不再轮询 ReadData("progress")。
+  // {stage, step, readTicks, maxTick, done, failed}）。不再轮询 ReadData("progress")。
   let resolveDone;
   let rejectDone;
   const done = new Promise((resolve, reject) => {
@@ -84,14 +84,6 @@ export async function loadDemoSession(path, onProgress) {
   for (let i = 0; i < 10 && !meta.mapName; i++) {
     await sleep(150);
     meta = await readJson(loader, 'meta');
-  }
-
-  // 解析完成 → 按装配顺序初始化玩家节点（POV 等消费方需要）
-  try {
-    const world = await node('World');
-    await world.invoke('InitializePlayers', new Uint8Array(0));
-  } catch (err) {
-    console.warn('[demo] InitializePlayers 失败:', err.message);
   }
 
   const scoreboard = await node('Scoreboard');

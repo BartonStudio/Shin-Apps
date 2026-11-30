@@ -81,13 +81,12 @@ int DemoApp::Run(const std::string& demoPath) {
     LOG_INFO("DemoViewer", "Webview 能力节点已挂载到域根");
 
     // 装配业务子树：CSRoot 的 BindRuntime 已自动创建
-    // Playback/World/Scoreboard/KillFeed/POV/Loader。
+    // World/Scoreboard/POV/Loader。
     //
     // demo 装载流程（IObject 驱动，前端发起）：
     //   1. 前端 Invoke Root/Loader "Load"（demo 路径）——后台线程解析 + 灌 store；
-    //   2. 前端读 Loader "progress"，done 后 Invoke Root/World "InitializePlayers"；
-    //   3. 之后 Playback "Play"/"Seek" 开始播放。
-    // 装配前 store 为空，InitializePlayers 是空操作（PlayerIds 为空）。
+    //   2. 前端等 Loader "progress" 事件 done，读 meta / Scoreboard 装配 UI；
+    //   3. 之后前端本地时钟按 tick Invoke World "SnapshotAt" 拉快照播放。
 
     // 3. 建内进程 WebView 桥接（共享内存二进制通道），让前端经 iobject-js 访问对象树，
     //    不再起 WebSocket 服务端、不占端口。

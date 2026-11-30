@@ -7,6 +7,7 @@
 
 #include <iobject/IRuntimeObject.hpp>
 #include <iobject/Runtime.hpp>
+#include <Introspection.hpp>
 
 #include "Encode.hpp"
 #include "EntityStore.hpp"
@@ -15,7 +16,7 @@
 // =============================================================================
 // 比分板 —— 纯聚合视图（PRD F6）
 //
-// 把 PlayerList 里各玩家的统计按队伍（CT/T）聚合，前端只渲染表格。
+// 把 EntityStore 里各玩家的统计按队伍（CT/T）聚合，前端只渲染表格。
 // 经济/KDA/ADR 等统计都在 C++ 侧算好。命令只有 ToggleVisible（显隐状态由 C++ 持有）。
 // 玩家名可点击切视角：前端直接调 POV.Spectate，不走比分板。
 // =============================================================================
@@ -33,7 +34,14 @@ public:
     void BindRuntime(iobject::IRuntimeObject* self) { self_ = self; }
 
     bool ReadData(iobject::DataChannelView channel, iobject::DataReceiver receiver) const {
-        if (channel == "rows") return ReadRowsAt(store_->CurrentTick(), receiver);
+        if (channel == "__channel__") return iobject::introspection::Reply(receiver, {
+            {"final", "末 tick 全场战绩（CT/T 各玩家 KDA/ADR/经济）"},
+            {"summary", "整场比分 + 回合区间 roundSpans + 地图/maxTick"},
+            {"visible", "战绩板当前是否可见"},
+        });
+        if (channel == "__method__") return iobject::introspection::Reply(receiver, {
+            {"ToggleVisible", "切换战绩板可见性，无参数"},
+        });
         // 战绩卡片的整场最终统计（末 tick 快照，与回合比分对齐）
         if (channel == "final") return ReadRowsAt(store_->MaxTick(), receiver);
         if (channel == "visible") return ReadVisible(receiver);

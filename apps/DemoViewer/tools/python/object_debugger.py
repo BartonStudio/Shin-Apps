@@ -34,20 +34,9 @@ DOMAIN = "demoviewer"
 
 
 # ---------------------------------------------------------------------------
-# 已知 channel / method 映射（协议枚举不出这些，这里提供下拉提示，仍允许手输）
+# channel / method 下拉提示由对象自描述通道自动发现（__channel__ / __method__），
+# 详见 platform/host/Introspection.hpp。下拉框可编辑，仍允许手输任意名字。
 # ---------------------------------------------------------------------------
-KNOWN_CHANNELS = {
-    "Loader": ["progress", "meta"],
-    "Scoreboard": ["rows", "final", "summary"],
-    "KillFeed": ["entries"],
-    "World": ["snapshot"],
-    "POV": ["state"],
-}
-KNOWN_METHODS = {
-    "Loader": ["Load"],
-    "World": ["SnapshotAt", "InitializePlayers"],
-    "POV": ["Follow", "SetFree"],
-}
 
 
 class DebugWorker(QObject):
@@ -195,6 +184,10 @@ class ObjectDebugger(QWidget):
         gl.addWidget(self.lbl_addr, 0, 0, 1, 2)
         self.lbl_children = QLabel("子对象: —")
         gl.addWidget(self.lbl_children, 1, 0, 1, 2)
+        self.lbl_desc = QLabel("公开能力: （读取 __channel__ / __method__ 中…）")
+        self.lbl_desc.setWordWrap(True)
+        self.lbl_desc.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        gl.addWidget(self.lbl_desc, 2, 0, 1, 2)
         rl.addWidget(info_box)
 
         # 读取通道
@@ -229,7 +222,16 @@ class ObjectDebugger(QWidget):
             "留空 = 空字节；否则视为 JSON 文本自动 msgpack 编码（数字/字符串/对象/数组）")
         self.edt_args.setMaximumHeight(80)
         avl.addWidget(self.edt_args)
+        arg_actions = QHBoxLayout()
+        arg_actions.addStretch(1)
+        self.btn_args_example = QPushButton("填入示例")
+        self.btn_args_example.setToolTip("按当前 method 填入一份可直接用的参数示例")
+        self.btn_args_example.clicked.connect(self._fill_args_example)
+        arg_actions.addWidget(self.btn_args_example)
+        avl.addLayout(arg_actions)
         rl.addWidget(arg_box)
+        # 切换 method 时更新 args 占位提示（给出该方法的参数形状）
+        self.cmb_method.currentTextChanged.connect(self._on_method_changed)
 
         # 订阅事件
         sub_box = QGroupBox("事件订阅")
@@ -369,11 +371,63 @@ class ObjectDebugger(QWidget):
             return
         name = current.text(0)
         self.lbl_addr.setText(f"addr: {addr}   name: {name}")
-        # 更新 channel/method 下拉提示
+        # 下拉提示改为从对象自描述通道自动发现（简版元数据：name + desc）
         self.cmb_channel.clear()
-        self.cmb_channel.addItems(KNOWN_CHANNELS.get(name, []))
         self.cmb_method.clear()
-        self.cmb_method.addItems(KNOWN_METHODS.get(name, []))
+        self.lbl_desc.setText("公开能力: （读取 __channel__ / __method__ 中…）")
+        self._discover(addr)
+
+    def _discover(self, addr):
+        """异步读 __channel__ / __method__，填充下拉框并展示人读描述。"""
+        client = self.worker.client
+        if client is None:
+            return
+        state = {"channels": None, "methods": None}
+
+        def parse(raw):
+            if isinstance(raw, Exception) or not raw:
+                return []
+            try:
+                arr = msgpack.unpackb(raw, raw=False)
+                return arr if isinstance(arr, list) else []
+            except Exception:
+                return []
+
+        def finish():
+            # 两个通道都回来后才统一刷新（各自回调都可能先/后到）
+            ch = state["channels"]
+            me = state["methods"]
+            if ch is None or me is None:
+                return
+            self.cmb_channel.clear()
+            self.cmb_method.clear()
+            lines = []
+            if ch:
+                lines.append("通道:")
+                for e in ch:
+                    n = e.get("name", "?") if isinstance(e, dict) else str(e)
+                    d = e.get("desc", "") if isinstance(e, dict) else ""
+                    self.cmb_channel.addItem(n)
+                    lines.append(f"  · {n} — {d}")
+            if me:
+                lines.append("方法:")
+                for e in me:
+                    n = e.get("name", "?") if isinstance(e, dict) else str(e)
+                    d = e.get("desc", "") if isinstance(e, dict) else ""
+                    self.cmb_method.addItem(n)
+                    lines.append(f"  · {n} — {d}")
+            if not lines:
+                lines.append("该对象未声明公开能力（可手输名字直接调用）")
+            self.lbl_desc.setText("公开能力:\n" + "\n".join(lines))
+
+        def make_cb(key):
+            def cb(_rid, value):
+                state[key] = parse(value)
+                finish()
+            return cb
+
+        self._submit(lambda: client.read_data(addr, "__channel__"), make_cb("channels"))
+        self._submit(lambda: client.read_data(addr, "__method__"), make_cb("methods"))
 
     def _do_read(self):
         addr = self._addr_of_item(self.tree.currentItem())
@@ -448,6 +502,49 @@ class ObjectDebugger(QWidget):
             self._log(f"取消订阅失败: {value}")
         else:
             self._log("已取消订阅")
+
+    # ------------------------------------------------------------------
+    # args 参数示例（按当前 method 给出可直接用的 JSON 文本）
+    # ------------------------------------------------------------------
+    ARG_EXAMPLES = {
+        "SnapshotAt": ("30000", "填单个 uint32 tick，如 30000"),
+        "Snapshots": ('{"startTick": 30000, "count": 64}',
+                      "填 {startTick, count}，count 上限 256"),
+        "Load": ('"D:/workfolder/Shin-Apps/resource/42k-Dust2.dem"',
+                 "填 demo 绝对路径字符串（msgpack string）"),
+        "Spectate": ("1", "填玩家 EntityId（uint32），0=自由相机"),
+        "ToggleVisible": ("", "无参数，留空即可"),
+        "Navigate": ('{"url": "http://127.0.0.1:5173/"}', "填 {url}"),
+        "BindHotkey": ('{"modifiers": "Ctrl", "key": "F9", "action": "ToggleMaximize"}',
+                       "填 {modifiers, key, action}"),
+        "ZoomIn": ('{"step": 1.25}', "填 {step}"),
+        "ZoomOut": ('{"step": 0.8}', "填 {step}"),
+        "SetAlwaysOnTop": ('{"topmost": true}', "填 {topmost}"),
+        "OpenExternal": ('{"target": "https://example.com", "args": ""}', "填 {target, args}"),
+        "Download": ('{"url": "https://example.com/a.zip", "savePath": "D:/tmp/a.zip"}',
+                     "填 {url, savePath}"),
+    }
+
+    def _on_method_changed(self, method):
+        """切换 method 时更新 args 占位提示，不覆盖已输入内容。"""
+        _, hint = self.ARG_EXAMPLES.get(method, (None, None))
+        if hint:
+            self.edt_args.setPlaceholderText(
+                f"{method} 参数示例：{hint}；留空 = 空字节；JSON 自动 msgpack 编码")
+        else:
+            self.edt_args.setPlaceholderText(
+                "留空 = 空字节；否则视为 JSON 文本自动 msgpack 编码（数字/字符串/对象/数组）")
+
+    def _fill_args_example(self):
+        """把当前 method 的参数示例填进 args 框（覆盖已有内容）。"""
+        method = self.cmb_method.currentText().strip()
+        example, hint = self.ARG_EXAMPLES.get(method, (None, None))
+        if example is None:
+            QMessageBox.information(self, "提示",
+                                    f"没有为 {method or '当前方法'} 准备示例，请手动输入参数")
+            return
+        self.edt_args.setPlainText(example)
+        self._log(f"已填入 {method} 参数示例：{example or '(空)'}")
 
     # ------------------------------------------------------------------
     # args 编码：留空 → 空字节；否则按 JSON 文本 msgpack 编码
