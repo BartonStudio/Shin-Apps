@@ -6,6 +6,7 @@
 #include <iobject/Logger.hpp>
 #include <iobject/Runtime.hpp>
 
+#include <AudioNode.hpp>
 #include "CameraController.hpp"
 #include "DemoLoaderNode.hpp"
 #include "EntityStore.hpp"
@@ -19,7 +20,7 @@
 //   - 组合 iobject::Logger（Invoke("Log") 汇聚点，与 DemoRoot 相同的鸭子转发）；
 //   - 持有 EntityStore 的唯一所有权（shared_ptr），其余节点只持裸指针；
 //   - 在 BindRuntime 里一次性创建并挂载业务子树：
-//       World / Scoreboard / POV。
+//       World / Scoreboard / POV / Loader / Audio。
 //
 // 装配顺序：MakeRoot 返回本节点 → 框架回调 BindRuntime（挂业务子树）→
 //           解析器把数据灌进 store() → 前端按 tick Invoke World "SnapshotAt" 拉快照。
@@ -34,6 +35,7 @@ public:
     CSRoot() : store_(std::make_shared<EntityStore>()) {}
 
     ~CSRoot() {
+        delete audio_;
         delete pov_;
         delete scoreboard_;
         delete world_;
@@ -65,6 +67,11 @@ public:
         // 前端据 progress=done 读取元数据并进入播放（§装配顺序）。
         loader_ = iobject::Runtime::make<DemoLoaderNode>(store_.get());
         self_->Connect("Loader", loader_);
+
+        // 音效节点：Invoke("Play", msgpack(path)) 播放 resource 下的 mp3，
+        // WebView 前端与 9002 端口的 Python 客户端共用同一对象树。
+        audio_ = iobject::Runtime::make<shin::host::AudioNode>();
+        self_->Connect("Audio", audio_);
     }
 
     // ---- Logger 鸭子转发（Invoke("Log") 汇聚点）----
@@ -86,6 +93,7 @@ public:
     iobject::IRuntimeObject* scoreboard() const { return scoreboard_; }
     iobject::IRuntimeObject* pov() const { return pov_; }
     iobject::IRuntimeObject* loader() const { return loader_; }
+    iobject::IRuntimeObject* audio() const { return audio_; }
 
 private:
     iobject::Logger m_logger;
@@ -95,6 +103,7 @@ private:
     iobject::IRuntimeObject* scoreboard_ = nullptr;
     iobject::IRuntimeObject* pov_ = nullptr;
     iobject::IRuntimeObject* loader_ = nullptr;
+    iobject::IRuntimeObject* audio_ = nullptr;
 };
 
 } // namespace demoviewer

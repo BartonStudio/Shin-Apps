@@ -9,7 +9,8 @@
 #include <iobject/Runtime.hpp>
 #include <Introspection.hpp>
 
-#include "Encode.hpp"
+#include <MsgPack.hpp>
+
 #include "EntityStore.hpp"
 #include "EntityTypes.hpp"
 
@@ -61,7 +62,7 @@ public:
 
 private:
     bool ReadVisible(iobject::DataReceiver receiver) const {
-        SendBytes(EncodeMsgPack(nlohmann::json{{"visible", visible_}}), receiver);
+        shin::host::SendBytes(shin::host::EncodeMsgPack(nlohmann::json{{"visible", visible_}}), receiver);
         return true;
     }
 
@@ -91,7 +92,7 @@ private:
             {"maxTick", store_->MaxTick()},
             {"roundSpans", std::move(spans)},
         };
-        SendBytes(EncodeMsgPack(j), receiver);
+        shin::host::SendBytes(shin::host::EncodeMsgPack(j), receiver);
         return true;
     }
 
@@ -118,7 +119,7 @@ private:
                 t.push_back(std::move(row));
             }
         }
-        SendBytes(EncodeMsgPack(nlohmann::json{{"ct", std::move(ct)}, {"t", std::move(t)}}), receiver);
+        shin::host::SendBytes(shin::host::EncodeMsgPack(nlohmann::json{{"ct", std::move(ct)}, {"t", std::move(t)}}), receiver);
         return true;
     }
 

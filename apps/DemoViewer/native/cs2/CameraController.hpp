@@ -8,8 +8,10 @@
 #include <iobject/Runtime.hpp>
 #include <Introspection.hpp>
 
-#include "Encode.hpp"
+#include <MsgPack.hpp>
+
 #include "EntityStore.hpp"
+#include "JsonAdapters.hpp"
 #include "EntityTypes.hpp"
 
 // =============================================================================
@@ -78,7 +80,7 @@ private:
             {"pos", s ? ToJson(s->pos) : nlohmann::json::array({0.0f, 0.0f, 0.0f})},
             {"view", s ? ToJson(s->view) : nlohmann::json::array({0.0f, 0.0f})}
         };
-        SendBytes(EncodeMsgPack(j), receiver);
+        shin::host::SendBytes(shin::host::EncodeMsgPack(j), receiver);
         return true;
     }
 

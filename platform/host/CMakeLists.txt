@@ -13,6 +13,7 @@ add_library(shin_host STATIC
     WebviewHost.cpp
     RuntimeHost.cpp
     WebviewBridge.cpp
+    AudioNode.cpp
 )
 
 target_include_directories(shin_host
@@ -29,6 +30,7 @@ target_link_libraries(shin_host PUBLIC
     webview::core_static
     nlohmann_json::nlohmann_json
     IObject::IObject
+    winmm  # AudioNode 的 Win32 MCI 播放
 )
 
 set_target_properties(shin_host PROPERTIES FOLDER "Platform")

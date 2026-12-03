@@ -12,8 +12,9 @@
 #include <iobject/Executor.hpp>
 #include <Introspection.hpp>
 
+#include <MsgPack.hpp>
+
 #include "DemoLoader.hpp"
-#include "Encode.hpp"
 #include "EntityStore.hpp"
 
 // =============================================================================
@@ -145,7 +146,7 @@ private:
         };
         self_->Publish(
             "progress",
-            iobject::Runtime::make<iobject::EventPayloadData>(EncodeMsgPack(j)),
+            iobject::Runtime::make<iobject::EventPayloadData>(shin::host::EncodeMsgPack(j)),
             true);
     }
 
@@ -173,7 +174,7 @@ private:
             {"maxTick", maxTick},
             {"fileSizeBytes", fileSizeBytes},
         };
-        SendBytes(EncodeMsgPack(j), receiver);
+        shin::host::SendBytes(shin::host::EncodeMsgPack(j), receiver);
         return true;
     }
 
@@ -185,7 +186,7 @@ private:
             {"durationSec", static_cast<float>(maxTick_) / 64.0f},
             {"fileSizeBytes", fileSizeBytes_},
         };
-        SendBytes(EncodeMsgPack(j), receiver);
+        shin::host::SendBytes(shin::host::EncodeMsgPack(j), receiver);
         return true;
     }
 

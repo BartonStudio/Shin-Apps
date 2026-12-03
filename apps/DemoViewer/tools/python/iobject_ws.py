@@ -198,3 +198,50 @@ async def snapshots(client, world_addr, start_tick, count):
     dt_ms = (asyncio.get_event_loop().time() - t0) * 1000
     snaps = msgpack.unpackb(result, raw=False)
     return snaps, len(result), dt_ms
+
+
+async def get_audio(client):
+    """拿到域根下的 Audio 节点（native 的 Windows 音效播放模块）。"""
+    return await client.get_child(client.root_addr, "Audio")
+
+
+async def play_audio(client, path):
+    """从头重新播放 resource 目录下的 mp3；路径白名单由 native 侧校验。"""
+    audio = await get_audio(client)
+    await client.invoke(audio, "Play", msgpack.packb(path))
+
+
+async def pause_audio(client):
+    """暂停当前播放；仅 playing 状态可用，否则抛 RuntimeError。"""
+    audio = await get_audio(client)
+    await client.invoke(audio, "Pause")
+
+
+async def resume_audio(client):
+    """从暂停处继续；仅 paused 状态可用，未暂停时抛 RuntimeError 且不会开始播放。"""
+    audio = await get_audio(client)
+    await client.invoke(audio, "Resume")
+
+
+async def stop_audio(client):
+    """停止当前音效。"""
+    audio = await get_audio(client)
+    await client.invoke(audio, "Stop")
+
+
+async def set_audio_volume(client, volume):
+    """设置音量，volume 为 0..100 整数。"""
+    audio = await get_audio(client)
+    await client.invoke(audio, "SetVolume", msgpack.packb(int(volume)))
+
+
+async def audio_status(client):
+    """读取播放状态。
+
+    返回 {mode, lengthMs, positionMs, volume, file, lastError}。
+    mode 为单个状态字符串：idle/playing/paused/stopped/not ready。
+    lengthMs/positionMs 为毫秒；进度请自行按 positionMs/lengthMs 计算。
+    MCI 无进度事件，需要轮询。
+    """
+    audio = await get_audio(client)
+    return msgpack.unpackb(await client.read_data(audio, "status"), raw=False)

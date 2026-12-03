@@ -4,8 +4,10 @@
 #include <iobject/Runtime.hpp>
 #include <Introspection.hpp>
 
-#include "Encode.hpp"
+#include <MsgPack.hpp>
+
 #include "EntityStore.hpp"
+#include "JsonAdapters.hpp"
 #include "EntityTypes.hpp"
 
 // =============================================================================
@@ -77,7 +79,7 @@ public:
             for (std::uint32_t i = 0; i < count; ++i) {
                 arr.push_back(BuildSnapshotJson(start + i));
             }
-            SendBytes(EncodeMsgPack(arr), result);
+            shin::host::SendBytes(shin::host::EncodeMsgPack(arr), result);
             return true;
         }
         return false;
@@ -89,7 +91,7 @@ private:
     /// 2=Grenade 3=C4（EntityKind 原值）。killer/victim 只给 id，
     /// 前端用 snapshot.players 的 id→name 映射还原名字。
     bool SnapshotAt(Tick tick, iobject::DataReceiver receiver) const {
-        SendBytes(EncodeMsgPack(BuildSnapshotJson(tick)), receiver);
+        shin::host::SendBytes(shin::host::EncodeMsgPack(BuildSnapshotJson(tick)), receiver);
         return true;
     }
 
@@ -276,7 +278,7 @@ private:
                 {"fireArea", std::move(fire)},
             };
         }
-        SendBytes(EncodeMsgPack(nlohmann::json{{"paths", std::move(paths)}}), receiver);
+        shin::host::SendBytes(shin::host::EncodeMsgPack(nlohmann::json{{"paths", std::move(paths)}}), receiver);
         return true;
     }
 
